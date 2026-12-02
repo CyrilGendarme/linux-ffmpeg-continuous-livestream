@@ -1,4 +1,8 @@
+import errno
+import gc
 import hashlib
+import itertools
+import json
 import os
 import queue
 import random
@@ -15,7 +19,14 @@ from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 from .audio_feed import AudioFeeder
 from . import health
 from .config import LIVE_OPTIONS, OPTIONS_BY_NAME, background_sources, load_config_file, menu_lines, option_value, parse_args
-from .ffmpeg import PCM_SAMPLE_RATE, build_background_command, build_background_decoder_command, build_ffmpeg_command
+from .ffmpeg import (
+    PCM_SAMPLE_RATE,
+    build_background_command,
+    build_background_decoder_command,
+    build_ffmpeg_command,
+    low_priority,
+    overlay_fps,
+)
 from .health import clock, warning
 from .loudness import LoudnessNormalizer
 from .media import display_stem, extract_cover, extract_track_fields, ffprobe_json, find_audio_files, probe_duration_seconds
@@ -36,10 +47,22 @@ def ensure_dependencies() -> None:
             raise RuntimeError(f"Missing required tool: {tool}. Install FFmpeg first: sudo apt install ffmpeg")
 
 
+RESCAN_RETRY_SECONDS = 30.0
+
+
 def shuffled_forever(music_dir: Path, on_scan: Callable[[list], None] = lambda _tracks: None) -> Iterator[Path]:
-    """Yield tracks in random order, rescanning and reshuffling after each pass."""
+    """Yield tracks in random order, rescanning and reshuffling after each pass.
+
+    A folder that is missing or empty for a while (unmounted disk, sync in
+    progress) is retried: ending the playlist would stop the radio.
+    """
     while True:
-        tracks = find_audio_files(music_dir)
+        try:
+            tracks = find_audio_files(music_dir)
+        except FileNotFoundError as exc:
+            announce(warning("music-folder", f"{exc}; retrying in {RESCAN_RETRY_SECONDS:g}s"))
+            time.sleep(RESCAN_RETRY_SECONDS)
+            continue
         on_scan(tracks)
         random.shuffle(tracks)
         announce(f"Shuffled {len(tracks)} tracks")
@@ -66,7 +89,8 @@ def prepare_background(argv, source: Optional[str] = None) -> Path:
         announce(f"Preparing background loop once (cached in {cache_dir})...")
         partial = background.with_suffix(".partial.mp4")
         subprocess.run(
-            build_background_command(source, partial, argv.video_fps, argv.background_bitrate, argv.background_size),
+            low_priority(build_background_command(source, partial, argv.video_fps, argv.background_bitrate,
+                                                  argv.background_size)),
             check=True,
         )
         partial.replace(background)
@@ -190,6 +214,29 @@ class OverlayFeed:
         self.prerenderer.close()
 
 
+# Raw video goes through pipes of 64 KB by default: each 1-4 MB frame then takes
+# dozens of wake-ups of the writer and of FFmpeg. 1 MB is the largest size an
+# unprivileged process may ask for (/proc/sys/fs/pipe-max-size).
+VIDEO_PIPE_BYTES = 1024 * 1024
+
+
+def enlarge_pipe(fd: int, size: int = VIDEO_PIPE_BYTES) -> None:
+    """Grow a pipe's kernel buffer (Linux; silently does nothing elsewhere or when refused)."""
+    try:
+        import fcntl
+
+        fcntl.fcntl(fd, getattr(fcntl, "F_SETPIPE_SZ", 1031), size)
+    except (ImportError, OSError):
+        pass
+
+
+def write_all(fd: int, data) -> None:
+    """os.write() until every byte of `data` is written."""
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
 class BackgroundFeed:
     """Streams the looping backgrounds as raw frames, one video at a time.
 
@@ -198,6 +245,10 @@ class BackgroundFeed:
     loops are cached files, and a decoder for the next video is kept running
     ahead of time, so the cut happens on a ready frame; the encoder and the
     music never stop. The fade works on the raw frames (no re-encode).
+
+    Outside fades (nearly all the time) each frame is moved from the decoder's
+    pipe to the encoder's inside the kernel with os.splice (Linux): ~40 MB/s
+    at 720p30 that no longer goes through Python, nor holds its GIL.
     """
 
     def __init__(self, playlist: Sequence[Path], size: str, fps: float, fade_seconds: float = BACKGROUND_FADE_SECONDS) -> None:
@@ -215,6 +266,7 @@ class BackgroundFeed:
         self._new_playlist: Optional[List[Path]] = None
         self._last_track: Optional[Path] = None
         self._lock = threading.Lock()
+        self._splice = hasattr(os, "splice")
 
     @staticmethod
     def _level(value: int, black: int, level: float) -> int:
@@ -237,9 +289,31 @@ class BackgroundFeed:
             self._new_playlist = list(playlist)
 
     def _start(self, background: Path) -> subprocess.Popen:
-        return subprocess.Popen(
+        process = subprocess.Popen(
             build_background_decoder_command(background), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0
         )
+        enlarge_pipe(process.stdout.fileno())
+        return process
+
+    def _splice_frame(self, process: subprocess.Popen, output: int) -> Optional[bool]:
+        """Move one frame from the decoder to `output` without copying it through Python.
+
+        Returns False when the decoder stopped, None when splice is not
+        supported here (nothing was moved: copy the frame instead).
+        """
+        remaining = self.frame_size
+        while remaining:
+            try:
+                moved = os.splice(process.stdout.fileno(), output, remaining)
+            except OSError as exc:
+                if remaining == self.frame_size and exc.errno in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                    self._splice = False
+                    return None
+                raise
+            if not moved:
+                return False
+            remaining -= moved
+        return True
 
     def _read_frame(self, process: subprocess.Popen, frame: memoryview) -> bool:
         filled = 0
@@ -252,9 +326,13 @@ class BackgroundFeed:
 
     @staticmethod
     def _stop(process: Optional[subprocess.Popen]) -> None:
-        if process is not None and process.poll() is None:
+        if process is None:
+            return
+        if process.poll() is None:
             process.kill()
             process.wait()
+        if process.stdout is not None:
+            process.stdout.close()  # its pipe, at once rather than whenever the object is collected
 
     def _dim(self, frame: memoryview, step: int) -> None:
         """Scale the frame's brightness to step / fade_frames."""
@@ -270,8 +348,10 @@ class BackgroundFeed:
         step = 0
         target = 0
         replacement: Optional[List[Path]] = None  # new playlist, installed once the old video is black
+        enlarge_pipe(fd)
         try:
-            with open(fd, "wb", closefd=True) as output:
+            with open(fd, "wb", buffering=0, closefd=True) as output_file:
+                output = output_file.fileno()
                 while not stop.is_set():
                     if phase is None:
                         with self._lock:
@@ -285,13 +365,17 @@ class BackgroundFeed:
                     if warm is None and len(self._playlist) > 1:
                         warm = (following, self._start(self._playlist[following]))
 
-                    if not self._read_frame(current, frame):
+                    spliced = self._splice_frame(current, output) if phase is None and self._splice else None
+                    if spliced is None:
+                        spliced = self._read_frame(current, frame)
+                        if spliced:
+                            if phase == "out":
+                                self._dim(frame, self.fade_frames - 1 - step)
+                            elif phase == "in":
+                                self._dim(frame, step + 1)
+                            write_all(output, frame)
+                    if not spliced:
                         raise OSError(f"Background decoder stopped ({self.background})")
-                    if phase == "out":
-                        self._dim(frame, self.fade_frames - 1 - step)
-                    elif phase == "in":
-                        self._dim(frame, step + 1)
-                    output.write(frame)
 
                     if phase is not None:
                         step += 1
@@ -324,6 +408,8 @@ def start_encoder(stream_url: str, output_format: str, settings, realtime: bool 
     pipes = [os.pipe() for _ in range(4)]
     read_fds = tuple(read for read, _write in pipes)
     cmd = build_ffmpeg_command(*read_fds, stream_url, output_format, settings, realtime, duration)
+    for fd in read_fds:
+        enlarge_pipe(fd)  # raw video frames of 0.2 to 3.3 MB
     process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=read_fds)
     for fd in read_fds:
         os.close(fd)
@@ -417,6 +503,77 @@ class LiveConfig:
             self.background.set_playlist(playlist)
 
         threading.Thread(target=prepare, name="background-prepare", daemon=True).start()
+
+
+class ResumeState:
+    """The current track and position, saved every few seconds, so a restarted radio carries on with it.
+
+    When the whole radio process restarts (crash, out-of-memory kill, deploy,
+    `radiofull-headless.sh restart`), it would otherwise start a new random
+    track: listeners hear the track cut in the middle. Instead it resumes the
+    same track RESUME_BACKOFF_SECONDS before the last position sent (the audio
+    still inside the dead encoder, and downstream, never reached listeners).
+
+    Not used when the state is older than RESUME_MAX_AGE_SECONDS (the radio was
+    off), nor after RESUME_MAX_ATTEMPTS restarts at the same place (a track
+    that crashes the radio must not crash it forever).
+    """
+
+    SAVE_SECONDS = 5.0
+    RESUME_MAX_AGE_SECONDS = 15 * 60
+    RESUME_BACKOFF_SECONDS = 8.0
+    RESUME_MAX_ATTEMPTS = 3
+    PROGRESS_RESET_SECONDS = 60.0  # played this far past the resume point: it worked, reset the attempts
+
+    def __init__(self, path: Path, log: Callable[[str], None]) -> None:
+        self.path = path
+        self.log = log
+        self._next_save = 0.0
+        self._resumed: Optional[Tuple[Path, float]] = None  # what load() resumed
+        self._attempts = 0
+
+    def load(self) -> Optional[Tuple[Path, float]]:
+        """(track, seconds into it) to resume with, or None."""
+        try:
+            state = json.loads(self.path.read_text(encoding="utf-8"))
+            track, position = Path(state["track"]), float(state["position"])
+            saved, attempts = float(state["saved"]), int(state.get("attempts", 0))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        age = time.time() - saved
+        if not 0 <= age <= self.RESUME_MAX_AGE_SECONDS or not track.is_file():
+            return None
+        if attempts >= self.RESUME_MAX_ATTEMPTS:
+            self.log(warning("resume-skipped", f"{track.name} was resumed {attempts} times without playing on: "
+                             "starting a new track instead"))
+            return None
+        start = max(0.0, position - self.RESUME_BACKOFF_SECONDS)
+        self._resumed, self._attempts = (track, start), attempts + 1
+        self._write(track, start, self._attempts)
+        return track, start
+
+    def maybe_save(self, feeder: AudioFeeder, force: bool = False) -> None:
+        """Save where `feeder` is (at most once per SAVE_SECONDS unless `force`)."""
+        now = time.monotonic()
+        track = feeder.current_track
+        if track is None or (not force and now < self._next_save):
+            return
+        self._next_save = now + self.SAVE_SECONDS
+        position = feeder.track_frames_written / PCM_SAMPLE_RATE
+        if self._resumed is not None and (track != self._resumed[0]
+                                          or position > self._resumed[1] + self.PROGRESS_RESET_SECONDS):
+            self._resumed, self._attempts = None, 0
+        self._write(track, position, self._attempts)
+
+    def _write(self, track: Path, position: float, attempts: int) -> None:
+        state = {"track": str(track), "position": round(position, 2), "saved": time.time(), "attempts": attempts}
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(state), encoding="utf-8")
+            os.replace(temporary, self.path)
+        except OSError as exc:
+            self.log(f"Could not save the resume state: {exc}")
 
 
 FREEZE_WARN_SECONDS = 2.0  # no new frame for this long is reported as a freeze
@@ -518,7 +675,8 @@ def exit_hint(returncode: Optional[int], watchdog: ProgressWatchdog) -> str:
     return ""
 
 
-def run_cycle(feeder: AudioFeeder, overlay: OverlayFeed, live: LiveConfig, argv) -> bool:
+def run_cycle(feeder: AudioFeeder, overlay: OverlayFeed, live: LiveConfig, argv,
+              resume: Optional[ResumeState] = None) -> bool:
     """Run one encoder process. Returns True when every track has been played."""
     announce("Starting FFmpeg stream")
     process, background_fd, overlay_fds = start_encoder(argv.rtmp_url, argv.output_format, argv)
@@ -574,6 +732,8 @@ def run_cycle(feeder: AudioFeeder, overlay: OverlayFeed, live: LiveConfig, argv)
                 announce(warning(f"radio-{kind}", message))
             check_health()
             live.poll()
+            if resume is not None:
+                resume.maybe_save(feeder)
             try:
                 track = started.get(timeout=0.5)
             except queue.Empty:
@@ -640,14 +800,16 @@ def main() -> int:
 
     feeder: Optional[AudioFeeder] = None
     overlay: Optional[OverlayFeed] = None
+    resume_state: Optional[ResumeState] = None
     try:
         ensure_dependencies()
         health.start()
         if args.profile:
             announce(f"Using profile: {args.profile}")
-        overlay = OverlayFeed(args.video_fps, float(args.track_fade_seconds), announce)
+        overlay = OverlayFeed(overlay_fps(args), float(args.track_fade_seconds), announce)
         live = LiveConfig(args, overlay)
 
+        resume_state = ResumeState(Path(args.cache_dir).expanduser() / "resume.json", announce)
         normalizer = None
         if args.loudness_normalize:
             normalizer = LoudnessNormalizer(
@@ -669,6 +831,9 @@ def main() -> int:
             preloader.initial_listing()
             tracks = preloader.tracks_forever()
             prepare = preloader.wait_ready
+            resume_from = resume_state.load()
+            if resume_from and not preloader.adopt(resume_from[0]):
+                resume_from = None
 
             def on_upcoming(track: Path) -> None:
                 preloader.when_ready(track, lambda: prepare_upcoming(track))
@@ -676,6 +841,14 @@ def main() -> int:
             tracks = shuffled_forever(Path(args.music_dir), normalizer.scan_library if normalizer else lambda _tracks: None)
             prepare = lambda _track: True  # noqa: E731
             on_upcoming = prepare_upcoming
+            resume_from = resume_state.load()
+            music_dir = Path(args.music_dir).expanduser().resolve()
+            if resume_from and music_dir not in resume_from[0].resolve().parents:
+                resume_from = None  # the music folder changed meanwhile
+
+        if resume_from:
+            announce(f"Resuming {resume_from[0].name} at {clock(resume_from[1])} (the radio was restarted)")
+            tracks = itertools.chain([resume_from[0]], tracks)
 
         feeder = AudioFeeder(
             tracks,
@@ -684,12 +857,20 @@ def main() -> int:
             gain_for=normalizer.gain_db if normalizer else (lambda _track, _may_block: 0.0),
             on_upcoming=on_upcoming,
             prepare=prepare,
+            start_seconds=resume_from[1] if resume_from else 0.0,
         )
+
+        # Everything allocated so far lives as long as the process: keep it out of
+        # the garbage collector's scans, and collect less often, so that the
+        # collector does not pause the feeder threads while streaming.
+        gc.collect()
+        gc.freeze()
+        gc.set_threshold(10_000, 20, 20)
 
         while True:
             try:
                 # The feeder keeps its place, so a restarted encoder resumes the same track.
-                if run_cycle(feeder, overlay, live, args):
+                if run_cycle(feeder, overlay, live, args, resume_state):
                     break
             except KeyboardInterrupt:
                 announce("Shutting down cleanly.")
@@ -706,6 +887,8 @@ def main() -> int:
         return 1
     finally:
         if feeder is not None:
+            if resume_state is not None:
+                resume_state.maybe_save(feeder, force=True)  # a deliberate restart carries on too
             feeder.close()
         if overlay is not None:
             overlay.close()

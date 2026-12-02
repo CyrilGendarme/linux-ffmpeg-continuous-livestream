@@ -408,6 +408,23 @@ class R2Preloader:
         with self._lock:
             return bool(self._ok.get(path))
 
+    def adopt(self, path: Path) -> bool:
+        """Play `path`, already fully on disk, as the next track (the one resumed after a restart).
+
+        It joins the tracks kept on disk, so scheduling the following ones
+        does not evict it before it is opened. False if it is not there.
+        """
+        if path.parent != self.library.tracks_dir or not path.is_file():
+            return False
+        with self._lock:
+            ready = threading.Event()
+            ready.set()
+            self._ready[path], self._ok[path] = ready, True
+            if path in self._recent:
+                self._recent.remove(path)
+            self._recent.append(path)
+        return True
+
     def _evict(self) -> None:
         """Delete every cached track except the previous, current and next ones."""
         with self._lock:

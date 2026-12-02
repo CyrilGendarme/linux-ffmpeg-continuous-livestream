@@ -8,6 +8,12 @@ The feeder outlives the encoder: if the encoder is restarted (network drop,
 stall), feeding resumes from the exact position in the current track. The
 last REPLAY_SECONDS of audio sent are kept, so the audio a dead encoder still
 held (queued, never streamed) can be sent again with rewind(): nothing is skipped.
+
+A track that cannot be opened is skipped, and an unexpected error in the
+mixer restarts it on the next track: the playlist never ends because of one
+bad file (an ended playlist would stop the radio, which restarts on a new
+random track). `start_seconds` starts the first track part-way in, to resume
+it after the whole radio process restarted (see livestream.runner.ResumeState).
 """
 
 import subprocess
@@ -34,13 +40,17 @@ SLOW_OPEN_SECONDS = 2.0
 # Audio kept after it is sent, to replay what a dead encoder still held
 # (ffmpeg.AUDIO_QUEUE_SIZE is ~5 s, plus what sits in the filters). ~6 MB.
 REPLAY_SECONDS = 15.0
+# Pause after a track fails to open, or after a mixer error, so a lasting
+# failure (e.g. no memory left to start a decoder) does not spin through the playlist.
+FAILURE_PAUSE_SECONDS = 1.0
 
 
 class TrackDecoder:
-    def __init__(self, track: Path, gain_db: float) -> None:
+    def __init__(self, track: Path, gain_db: float, start_seconds: float = 0.0) -> None:
         self.track = track
+        self.start_seconds = start_seconds
         self.process = subprocess.Popen(
-            build_decoder_command(track, gain_db),
+            build_decoder_command(track, gain_db, start_seconds),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
         )
@@ -77,7 +87,7 @@ class TrackDecoder:
         except subprocess.TimeoutExpired:
             code = None
         self._probing.join(timeout=5)
-        decoded = self.frames_read / PCM_SAMPLE_RATE
+        decoded = self.start_seconds + self.frames_read / PCM_SAMPLE_RATE
         expected = self.expected_seconds
         length = f"decoded {clock(decoded)}" + (f" of {clock(expected)}" if expected else "")
         if code:
@@ -131,8 +141,11 @@ class AudioFeeder:
         gain_for: Callable[[Path, bool], float] = lambda _track, _may_block: 0.0,
         on_upcoming: Callable[[Path], None] = lambda _track: None,
         prepare: Callable[[Path], bool] = lambda _track: True,
+        start_seconds: float = 0.0,
     ) -> None:
         self._tracks = tracks
+        self._start_seconds = max(0.0, start_seconds)  # into the first track only (resume)
+        self._start_frames = 0  # where the track about to be announced starts
         self._prepare = prepare  # e.g. wait until a remote track is fully downloaded
         self._lookahead: Optional[Path] = None
         self._fade_frames = max(0, int(fade_seconds * PCM_SAMPLE_RATE))
@@ -162,16 +175,28 @@ class AudioFeeder:
             track = self._next_track()
             if track is None:
                 return None
-            if not self._prepare(track):
-                self._log(warning("track-skipped", f"{track.name} is unavailable (see the download error above)"))
+            start, self._start_seconds = self._start_seconds, 0.0
+            decoder: Optional[TrackDecoder] = None
+            try:
+                if not self._prepare(track):
+                    self._log(warning("track-skipped", f"{track.name} is unavailable (see the download error above)"))
+                    continue
+                # Blocking is only acceptable before any audio has been sent.
+                gain = self._gain_for(track, self.current_track is None)
+                if gain:
+                    self._log(f"Loudness gain {gain:+.1f} dB for {track.name}")
+                decoder = TrackDecoder(track, gain, start)
+                head = decoder.read(max(self._fade_frames, CHUNK_FRAMES))
+            except Exception as exc:  # e.g. no memory left to start the decoder
+                if decoder is not None:
+                    decoder.close()
+                self._log(warning("track-skipped", f"{track.name} could not be opened: {exc!r}"))
+                time.sleep(FAILURE_PAUSE_SECONDS)
                 continue
-            # Blocking is only acceptable before any audio has been sent.
-            gain = self._gain_for(track, self.current_track is None)
-            if gain:
-                self._log(f"Loudness gain {gain:+.1f} dB for {track.name}")
-            decoder = TrackDecoder(track, gain)
-            head = decoder.read(max(self._fade_frames, CHUNK_FRAMES))
             if head:
+                if start:
+                    self._log(f"Resuming {track.name} at {clock(start)}")
+                self._start_frames = int(start * PCM_SAMPLE_RATE)
                 return decoder, head
             decoder.close()
             self._log(warning("track-skipped", f"{track.name} is unreadable (no audio decoded)"))
@@ -239,13 +264,22 @@ class AudioFeeder:
                 if self._replay:
                     self._pending = self._replay.popleft()
                 else:
-                    item = next(self._chunks, None)
+                    try:
+                        item = next(self._chunks, None)
+                    except Exception as exc:
+                        # The mixer is dead (its decoder was closed): start it again on the next track.
+                        during = self.current_track.name if self.current_track else "startup"
+                        self._log(warning("audio-error", f"the audio mixer failed during {during} "
+                                          f"({exc!r}); continuing with the next track"))
+                        self._chunks = self._generate()
+                        stop.wait(FAILURE_PAUSE_SECONDS)
+                        continue
                     if item is None:
                         sink.flush()
                         return True
                     if isinstance(item, Path):
                         self.previous_track, self.current_track = self.current_track, item
-                        self.track_frames_written = 0
+                        self.track_frames_written, self._start_frames = self._start_frames, 0
                         on_track_start(item)
                         continue
                     self._pending = (item, self.current_track)

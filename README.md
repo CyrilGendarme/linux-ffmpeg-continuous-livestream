@@ -69,7 +69,27 @@ that track (`WARNING bucket-download` then `track-skipped`).
 ./radiofull-headless.sh          # start (add: stop | restart | status | logs radio)
 ```
 
-Logs are in `logs/`.
+Logs are in `logs/`. With passwordless sudo, `start` also raises the pipeline's priority (nice -10) and shields it
+from the out-of-memory killer.
+
+On a server, prefer systemd: same logs, starts at boot, and the priority and out-of-memory protection need no
+passwordless sudo:
+
+```bash
+./radiofull-headless.sh install-systemd    # replaces the nohup pipeline; uninstall-systemd goes back
+sudo systemctl restart radio.target         # or stop / status
+```
+
+If the radio process itself restarts (crash, out-of-memory kill, deploy, restart), it carries on with the track
+that was playing, 8 s before where it stopped, instead of starting a new random one (`cache_dir/resume.json`;
+not after 15 minutes off, nor more than 3 times at the same place).
+
+## Lighter on CPU
+
+- `overlay_fps` (e.g. 15): the text overlays are piped at this rate (~4 MB per frame) and FFmpeg repeats each frame
+  until the next one; the typing animations look the same.
+- Background frames go from their decoder to the encoder inside the kernel (`os.splice`), not through Python.
+- Loudness measurement, overlay pre-rendering and background preparation run at the lowest priority.
 
 ## Incidents
 
@@ -87,7 +107,10 @@ grep -h WARNING logs/radio.log logs/switcher.log | sort -k3,4     # both logs, i
 | Kind | Meaning |
 | --- | --- |
 | `track-cut` | A track stopped before its end: decoder error, or a truncated/damaged file (decoded vs. expected length). |
-| `track-skipped` | A track was not played at all: its download failed or no audio could be decoded. |
+| `track-skipped` | A track was not played at all: its download failed, it could not be opened (e.g. no memory to start its decoder) or no audio could be decoded. |
+| `audio-error` | The audio mixer failed unexpectedly: it restarts on the next track instead of stopping the radio. |
+| `music-folder` | The music folder is missing or empty: retried every 30 s. |
+| `resume-skipped` | The radio restarted at the same place 3 times: it starts a new track instead of resuming that one. |
 | `bucket-download` | Downloading a track from the bucket failed (network, keys, missing object): the track is skipped. |
 | `bucket-storage` | The R2 bucket is close to the 10 GB free storage. |
 | `slow-next-track` | Opening the next track took over 2 s (download or disk); the radio may have frozen meanwhile. |

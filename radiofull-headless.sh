@@ -10,6 +10,134 @@ LOGDIR="$DIR/logs"
 
 mkdir -p "$RUNDIR" "$LOGDIR"
 
+# Priority of the pipeline over everything else on the machine (apt, backups,
+# a shell session...), and protection from the out-of-memory killer, which
+# would otherwise pick the biggest process: the radio. Children (encoders,
+# decoders) inherit both. Background work inside the radio (loudness scan,
+# overlay pre-rendering) lowers its own priority from there.
+PIPELINE_NICE=-10
+PIPELINE_OOM_SCORE_ADJ=-900
+SYSTEMD_DIR=/etc/systemd/system
+SYSTEMD_UNITS=(radio-mediamtx.service radio-radio.service radio-switcher.service)
+
+# Best effort for the nohup launcher: needs passwordless sudo (the systemd
+# units installed by "install-systemd" set this up without it).
+prioritize() {
+    local name="$1" pid="$2"
+
+    if ! sudo -n true 2>/dev/null; then
+        echo "  $name keeps the default priority (no passwordless sudo; '$0 install-systemd' sets it up)"
+        return 0
+    fi
+
+    # The restart loop leads its own process group: renice all of it.
+    sudo -n renice -n "$PIPELINE_NICE" -g "$pid" >/dev/null 2>&1 || true
+    local member
+    for member in $(pgrep -g "$pid" 2>/dev/null); do
+        echo "$PIPELINE_OOM_SCORE_ADJ" | sudo -n tee "/proc/$member/oom_score_adj" >/dev/null 2>&1 || true
+    done
+    echo "  $name: nice $PIPELINE_NICE, oom_score_adj $PIPELINE_OOM_SCORE_ADJ"
+}
+
+systemd_active() {
+    systemctl is-active --quiet radio.target 2>/dev/null
+}
+
+write_unit() {
+    local file="$1"
+    shift
+    printf '%s\n' "$@" | sudo tee "$SYSTEMD_DIR/$file" >/dev/null
+}
+
+install_systemd() {
+    local user python
+    user="$(id -un)"
+    python="$(command -v python3)"
+
+    echo "Stopping the nohup pipeline (if running)..."
+    "$0" stop >/dev/null
+
+    local common=(
+        "User=$user"
+        "WorkingDirectory=$DIR"
+        "Restart=always"
+        "RestartSec=3"
+        "Nice=$PIPELINE_NICE"
+        "OOMScoreAdjust=$PIPELINE_OOM_SCORE_ADJ"
+        "IOSchedulingClass=best-effort"
+        "IOSchedulingPriority=0"
+        "Environment=PYTHONUNBUFFERED=1"
+        "TimeoutStopSec=20"
+        "StandardError=inherit"
+    )
+
+    write_unit radio.target \
+        "[Unit]" \
+        "Description=Radio livestream pipeline (MediaMTX, radio, switcher)" \
+        "Wants=${SYSTEMD_UNITS[*]}" \
+        "" \
+        "[Install]" \
+        "WantedBy=multi-user.target"
+
+    write_unit radio-mediamtx.service \
+        "[Unit]" \
+        "Description=Radio livestream: MediaMTX" \
+        "PartOf=radio.target" \
+        "Wants=network-online.target wg-quick@wg0.service" \
+        "After=network-online.target wg-quick@wg0.service" \
+        "StartLimitIntervalSec=0" \
+        "" \
+        "[Service]" \
+        "${common[@]}" \
+        "ExecStart=$DIR/mediamtx/mediamtx $DIR/mediamtx/mediamtx.yml" \
+        "StandardOutput=append:$LOGDIR/mediamtx.log"
+
+    write_unit radio-radio.service \
+        "[Unit]" \
+        "Description=Radio livestream: radio encoder" \
+        "PartOf=radio.target" \
+        "Wants=radio-mediamtx.service" \
+        "After=radio-mediamtx.service" \
+        "StartLimitIntervalSec=0" \
+        "" \
+        "[Service]" \
+        "${common[@]}" \
+        "ExecStart=$python -u -m livestream.runner --config $DIR/config.json --rtmp-url rtmp://127.0.0.1:1935/radio" \
+        "StandardOutput=append:$LOGDIR/radio.log"
+
+    write_unit radio-switcher.service \
+        "[Unit]" \
+        "Description=Radio livestream: source switcher" \
+        "PartOf=radio.target" \
+        "Wants=radio-mediamtx.service" \
+        "After=radio-mediamtx.service radio-radio.service" \
+        "StartLimitIntervalSec=0" \
+        "" \
+        "[Service]" \
+        "${common[@]}" \
+        "ExecStartPre=$python -m livestream.switcher --config $DIR/config.json --prepare-offline-clip" \
+        "ExecStart=$python -u -m livestream.switcher --config $DIR/config.json" \
+        "StandardOutput=append:$LOGDIR/switcher.log"
+
+    sudo systemctl daemon-reload || return 1
+    sudo systemctl enable radio.target || return 1  # it pulls in the three services
+    sudo systemctl restart radio.target || return 1
+    echo
+    echo "Installed: the pipeline now runs under systemd and starts at boot."
+    echo "  sudo systemctl restart radio.target   # or stop / status"
+    echo "  $0 logs radio                         # logs stay in $LOGDIR/"
+}
+
+uninstall_systemd() {
+    sudo systemctl disable --now radio.target "${SYSTEMD_UNITS[@]}" 2>/dev/null || true
+    local unit
+    for unit in radio.target "${SYSTEMD_UNITS[@]}"; do
+        sudo rm -f "$SYSTEMD_DIR/$unit"
+    done
+    sudo systemctl daemon-reload
+    echo "systemd units removed; '$0 start' runs the pipeline with nohup again."
+}
+
 # Run one component continuously, restarting it if it exits.
 worker() {
     local name="$1"
@@ -66,6 +194,7 @@ start_one() {
 
     if kill -0 "$pid" 2>/dev/null; then
         echo "$name started (PID $pid)"
+        prioritize "$name" "$pid"
     else
         echo "ERROR: $name failed to start. Check $LOGDIR/$name.log"
         rm -f "$pidfile"
@@ -107,6 +236,11 @@ stop_one() {
 
 case "${1:-start}" in
     start)
+        if systemd_active; then
+            echo "The pipeline runs under systemd: use 'sudo systemctl restart radio.target'."
+            exit 1
+        fi
+
         echo "Enabling WireGuard..."
         sudo systemctl enable --now wg-quick@wg0 || exit 1
 
@@ -177,7 +311,19 @@ case "${1:-start}" in
         "$0" start
         ;;
 
+    install-systemd)
+        install_systemd
+        ;;
+
+    uninstall-systemd)
+        uninstall_systemd
+        ;;
+
     status)
+        if systemd_active || systemctl is-enabled --quiet radio.target 2>/dev/null; then
+            systemctl --no-pager status radio.target "${SYSTEMD_UNITS[@]}" | grep -E '^\S|Active:|Main PID:'
+            echo
+        fi
         for name in mediamtx radio switcher; do
             pidfile="$RUNDIR/$name.pid"
 
@@ -212,7 +358,7 @@ case "${1:-start}" in
         ;;
 
     *)
-        echo "Usage: $0 {start|stop|restart|status|logs}"
+        echo "Usage: $0 {start|stop|restart|status|logs|install-systemd|uninstall-systemd}"
         exit 1
         ;;
 esac

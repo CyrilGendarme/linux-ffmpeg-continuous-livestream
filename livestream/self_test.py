@@ -189,12 +189,12 @@ def check_encoder_speed(config_path: Optional[str]) -> str:
     import threading
 
     from .config import parse_args as parse_stream_args
-    from .ffmpeg import PCM_CHANNELS, PCM_SAMPLE_RATE
+    from .ffmpeg import PCM_CHANNELS, PCM_SAMPLE_RATE, overlay_fps
     from .runner import BackgroundFeed, OverlayFeed, prepare_background, start_encoder
 
     settings = parse_stream_args(["--config", config_path, "--rtmp-url", "-"])
     background = BackgroundFeed([prepare_background(settings)], settings.background_size, settings.video_fps)
-    overlay = OverlayFeed(settings.video_fps, 0.0, announce)
+    overlay = OverlayFeed(overlay_fps(settings), 0.0, announce)
     overlay.renderer.on_track({"artist": "Self Test Artist", "title": "Self Test Title", "album": "Album", "year": "2026"}, None)
 
     process, background_fd, overlay_fds = start_encoder(

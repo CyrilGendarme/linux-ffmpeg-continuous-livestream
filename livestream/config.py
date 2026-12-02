@@ -71,6 +71,10 @@ OPTIONS: List[Option] = [
     Option("video_bufsize", str, None, "Video", "Rate buffer", "Rate-control buffer; empty = same as the bitrate (1 second).",
            nullable=True, pattern="bitrate"),
     Option("video_fps", float, 30.0, "Video", "Frame rate", "Output frames per second.", minimum=1, maximum=60),
+    Option("overlay_fps", float, None, "Video", "Overlay frame rate",
+           "Frames per second of the text overlays (panel, title, countdown); empty = the video frame rate. "
+           "15 halves the overlay work at 30 fps (each frame is ~4 MB to pipe) with barely visible "
+           "difference in the typing animations.", nullable=True, minimum=1, maximum=60),
     Option("video_size", str, "1920x1080", "Video", "Resolution", "Output WxH; the layout is drawn at 1920x1080 then scaled.",
            pattern="size"),
     Option("video_preset", str, "veryfast", "Video", "x264 preset", "Faster presets use less CPU (lower quality per bit).",

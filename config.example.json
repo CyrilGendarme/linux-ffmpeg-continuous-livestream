@@ -18,6 +18,7 @@
   "track_fade_seconds": 3.0,
   "video_bitrate": "2000k",
   "video_fps": 30,
+  "overlay_fps": 15,
   "video_size": "1920x1080",
   "background_size": "1280x720",
   "video_preset": "superfast",

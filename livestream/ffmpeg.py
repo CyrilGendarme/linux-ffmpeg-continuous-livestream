@@ -1,3 +1,4 @@
+import shutil
 from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlsplit
@@ -15,17 +16,44 @@ PCM_CHANNELS = 2
 # (FFmpeg logs "Thread message queue blocking" once per input; that is expected).
 # Larger queues let encoding ride out short stalls on the Python side
 # (GC, prerendering, disk) at the cost of overlay latency and memory:
-# 64 raw frames is ~2 s at 30 fps and ~170 MB across the three overlay inputs;
+# 2 s of overlay frames is ~170 MB across the three overlay inputs at 30 fps
+# (overlay_fps lowers both the memory and the piping);
 # 256 PCM packets (1024 samples each) is ~5 s of audio.
-OVERLAY_QUEUE_SIZE = 64
+OVERLAY_QUEUE_SECONDS = 2.0
 AUDIO_QUEUE_SIZE = 256
 # The background is 3 MB per raw frame: 16 frames is ~0.5 s at 30 fps and ~50 MB.
 BACKGROUND_QUEUE_SIZE = 16
 
 
-def build_decoder_command(track: Path, gain_db: float = 0.0) -> List[str]:
-    """Decode a single track to raw PCM on stdout, applying a fixed gain."""
+def overlay_fps(settings) -> float:
+    """Frame rate of the overlay inputs: `overlay_fps`, or the video frame rate when unset.
+
+    FFmpeg's overlay filter repeats the last overlay frame between two new
+    ones, so a lower rate only makes the text animations a little less smooth,
+    while the piping (~4 MB per overlay frame) drops in proportion.
+    """
+    rate = getattr(settings, "overlay_fps", None)
+    return min(float(rate), float(settings.video_fps)) if rate else float(settings.video_fps)
+
+
+def overlay_queue_size(fps: float) -> int:
+    """Overlay frames FFmpeg may queue per input: OVERLAY_QUEUE_SECONDS at `fps`."""
+    return max(4, round(OVERLAY_QUEUE_SECONDS * fps))
+
+
+def low_priority(cmd: List[str]) -> List[str]:
+    """Run `cmd` at the lowest CPU and disk priority (Linux), so it never competes with the stream."""
+    if shutil.which("nice"):
+        if shutil.which("ionice"):
+            cmd = ["ionice", "-c", "3", *cmd]
+        cmd = ["nice", "-n", "19", *cmd]
+    return cmd
+
+
+def build_decoder_command(track: Path, gain_db: float = 0.0, start_seconds: float = 0.0) -> List[str]:
+    """Decode a single track to raw PCM on stdout, applying a fixed gain, from `start_seconds` in."""
     gain = ["-af", f"volume={gain_db:.2f}dB"] if gain_db else []
+    seek = ["-ss", f"{start_seconds:.3f}"] if start_seconds > 0 else []
     return [
         "ffmpeg",
         "-nostdin",
@@ -34,6 +62,7 @@ def build_decoder_command(track: Path, gain_db: float = 0.0) -> List[str]:
         "error",
         "-threads",
         "1",
+        *seek,
         "-i",
         str(track),
         "-map",
@@ -159,9 +188,12 @@ def build_ffmpeg_command(
 
     `settings` provides video_bitrate, video_bufsize, video_fps, video_size,
     video_preset, encoder_threads, rc_lookahead, audio_bitrate,
-    keyframe_seconds, network_timeout and background_size (see config.OPTIONS).
+    keyframe_seconds, network_timeout, background_size and overlay_fps (see config.OPTIONS).
     """
     fps = f"{settings.video_fps:g}"
+    # The overlays may come at a lower rate (overlay_fps): FFmpeg repeats their last frame.
+    ofps = overlay_fps(settings)
+    overlay_rate, overlay_queue = f"{ofps:g}", str(overlay_queue_size(ofps))
     scale_out = "" if settings.video_size == LAYOUT_SIZE else f",scale={settings.video_size.replace('x', ':')}"
     # Bilinear is plenty for a moving background under the overlay, and cheap.
     scale_bg = "null" if settings.background_size == LAYOUT_SIZE else f"scale={LAYOUT_SIZE.replace('x', ':')}:flags=bilinear"
@@ -201,7 +233,7 @@ def build_ffmpeg_command(
         "-i",
         f"pipe:{background_fd}",
         "-thread_queue_size",
-        str(OVERLAY_QUEUE_SIZE),
+        overlay_queue,
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -209,11 +241,11 @@ def build_ffmpeg_command(
         "-video_size",
         f"{PANEL_W}x{CANVAS_H}",
         "-framerate",
-        fps,
+        overlay_rate,
         "-i",
         f"pipe:{panel_fd}",
         "-thread_queue_size",
-        str(OVERLAY_QUEUE_SIZE),
+        overlay_queue,
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -221,11 +253,11 @@ def build_ffmpeg_command(
         "-video_size",
         f"{CENTER_W}x{CENTER_H}",
         "-framerate",
-        fps,
+        overlay_rate,
         "-i",
         f"pipe:{title_fd}",
         "-thread_queue_size",
-        str(OVERLAY_QUEUE_SIZE),
+        overlay_queue,
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -233,7 +265,7 @@ def build_ffmpeg_command(
         "-video_size",
         f"{COUNTDOWN_W}x{COUNTDOWN_H}",
         "-framerate",
-        fps,
+        overlay_rate,
         "-i",
         f"pipe:{countdown_fd}",
         "-thread_queue_size",

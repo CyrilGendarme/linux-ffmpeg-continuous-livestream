@@ -1,0 +1,227 @@
+"""The radio keeps playing through bad tracks, mixer errors and its own restarts; lighter piping.
+
+    python -m unittest livestream.test_resilience
+"""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from livestream import audio_feed
+from livestream.audio_feed import AudioFeeder
+from livestream.ffmpeg import build_decoder_command, build_ffmpeg_command, overlay_fps, overlay_queue_size
+from livestream.runner import BackgroundFeed, ResumeState
+
+
+def make_track(path: Path, seconds: float) -> None:
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=d={seconds}",
+                    "-ar", "48000", "-ac", "2", str(path)], check=True)
+
+
+def play(feeder: AudioFeeder) -> list:
+    started = []
+    feeder.feed(io.BytesIO(), started.append, threading.Event())
+    return started
+
+
+@mock.patch.object(audio_feed, "FAILURE_PAUSE_SECONDS", 0.0)
+class PlaylistSurvivesErrorsTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.a, self.b = Path(self.folder.name) / "a.mp3", Path(self.folder.name) / "b.mp3"
+        make_track(self.a, 2)
+        make_track(self.b, 2)
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def test_track_that_cannot_be_opened_is_skipped(self):
+        def prepare(track):
+            if track == self.a:
+                raise OSError(12, "Cannot allocate memory")
+            return True
+
+        log = []
+        feeder = AudioFeeder(iter([self.a, self.b]), 0.5, log.append, prepare=prepare)
+        self.assertEqual(play(feeder), [self.b])
+        skipped = [line for line in log if "track-skipped" in line]
+        self.assertEqual(len(skipped), 1, log)
+        self.assertIn("a.mp3 could not be opened", skipped[0])
+
+    def test_mixer_error_continues_with_the_next_track(self):
+        reads = []
+        real_read = audio_feed.TrackDecoder.read
+
+        def read(decoder, frames):
+            reads.append(decoder.track)
+            if decoder.track == self.a and reads.count(self.a) == 3:  # mid-track
+                raise RuntimeError("boom")
+            return real_read(decoder, frames)
+
+        log = []
+        feeder = AudioFeeder(iter([self.a, self.b]), 0.5, log.append)
+        with mock.patch.object(audio_feed.TrackDecoder, "read", read):
+            self.assertEqual(play(feeder), [self.a, self.b])
+        errors = [line for line in log if "audio-error" in line]
+        self.assertEqual(len(errors), 1, log)
+        self.assertIn("during a.mp3", errors[0])
+
+
+class StartOffsetTest(unittest.TestCase):
+    def test_first_track_starts_part_way_in(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a, b = Path(folder) / "a.mp3", Path(folder) / "b.mp3"
+            make_track(a, 10)
+            make_track(b, 2)
+            log = []
+            feeder = AudioFeeder(iter([a, b]), 0.0, log.append, start_seconds=6.0)
+            positions = []
+            sink = io.BytesIO()
+
+            def started(track):
+                positions.append((track.name, feeder.track_frames_written / 48000))
+
+            self.assertTrue(feeder.feed(sink, started, threading.Event()))
+            self.assertEqual(positions, [("a.mp3", 6.0), ("b.mp3", 0.0)])  # the offset applies once
+            played = feeder.frames_written / 48000
+            self.assertAlmostEqual(played, 4.0 + 2.0, delta=0.2)
+            self.assertFalse([line for line in log if "track-cut" in line], log)  # 4 of 10 s is not a cut
+            self.assertIn("Resuming a.mp3 at 0:06", log)
+
+    def test_decoder_seeks_before_its_input(self):
+        command = build_decoder_command(Path("t.mp3"), 0.0, 12.5)
+        self.assertEqual(command[command.index("-ss") + 1], "12.500")
+        self.assertLess(command.index("-ss"), command.index("-i"))
+        self.assertNotIn("-ss", build_decoder_command(Path("t.mp3")))
+
+
+class ResumeStateTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.track = Path(self.folder.name) / "song.mp3"
+        self.track.write_bytes(b"x")
+        self.path = Path(self.folder.name) / "resume.json"
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def feeder(self, seconds: float) -> SimpleNamespace:
+        return SimpleNamespace(current_track=self.track, track_frames_written=int(seconds * 48000))
+
+    def test_resumes_a_little_before_the_last_position(self):
+        ResumeState(self.path, print).maybe_save(self.feeder(100.0))
+        self.assertEqual(ResumeState(self.path, print).load(), (self.track, 92.0))
+
+    def test_old_state_or_missing_track_is_ignored(self):
+        ResumeState(self.path, print).maybe_save(self.feeder(100.0))
+        state = json.loads(self.path.read_text())
+        self.path.write_text(json.dumps({**state, "saved": time.time() - 3600}))
+        self.assertIsNone(ResumeState(self.path, print).load())
+        self.path.write_text(json.dumps({**state, "track": str(self.track) + ".gone"}))
+        self.assertIsNone(ResumeState(self.path, print).load())
+        self.path.write_text("not json")
+        self.assertIsNone(ResumeState(self.path, print).load())
+
+    def test_a_track_that_keeps_crashing_the_radio_is_given_up(self):
+        ResumeState(self.path, print).maybe_save(self.feeder(100.0))
+        log = []
+        for _restart in range(ResumeState.RESUME_MAX_ATTEMPTS):
+            state = ResumeState(self.path, log.append)
+            self.assertIsNotNone(state.load())
+            state.maybe_save(self.feeder(95.0), force=True)  # crashes again soon after
+        self.assertIsNone(ResumeState(self.path, log.append).load())
+        self.assertIn("resume-skipped", log[-1])
+
+    def test_attempts_reset_once_it_plays_on(self):
+        ResumeState(self.path, print).maybe_save(self.feeder(100.0))
+        state = ResumeState(self.path, print)
+        state.load()
+        state.maybe_save(self.feeder(92.0 + ResumeState.PROGRESS_RESET_SECONDS + 1), force=True)
+        self.assertEqual(json.loads(self.path.read_text())["attempts"], 0)
+
+
+class OverlayRateTest(unittest.TestCase):
+    def settings(self, **values) -> SimpleNamespace:
+        base = dict(video_fps=30.0, overlay_fps=None, video_size="1920x1080", background_size="1280x720",
+                    video_bitrate="2000k", video_bufsize=None, video_preset="superfast", encoder_threads=2,
+                    rc_lookahead=None, audio_bitrate="160k", keyframe_seconds=2.0, network_timeout=10.0)
+        return SimpleNamespace(**{**base, **values})
+
+    def inputs(self, settings) -> list:
+        command = build_ffmpeg_command(3, 4, 5, 6, "rtmp://127.0.0.1/radio", "flv", settings)
+        found = []
+        for index, arg in enumerate(command):
+            if arg == "-i" and command[index + 1].startswith("pipe:") and command[index + 1] != "pipe:0":
+                block = command[:index]
+                found.append((block[len(block) - 1 - block[::-1].index("-framerate") + 1],
+                              block[len(block) - 1 - block[::-1].index("-thread_queue_size") + 1]))
+        return found
+
+    def test_overlays_at_their_own_rate_with_two_seconds_of_queue(self):
+        background, *overlays = self.inputs(self.settings(overlay_fps=15.0))
+        self.assertEqual(background[0], "30")
+        self.assertEqual(overlays, [("15", "30")] * 3)
+
+    def test_default_and_bounds(self):
+        self.assertEqual(overlay_fps(self.settings()), 30.0)
+        self.assertEqual(overlay_fps(self.settings(overlay_fps=60.0)), 30.0)  # never above the video
+        self.assertEqual(overlay_queue_size(30.0), 60)
+        self.assertEqual(overlay_queue_size(1.0), 4)
+
+
+class FakeDecoder:
+    """Stands in for the background decoder: writes `frames` numbered frames, then ends."""
+
+    def __init__(self, frame_size: int, frames: int, first: int) -> None:
+        code = (f"import sys\nfor n in range({first}, {first + frames}):\n"
+                f"    sys.stdout.buffer.write(bytes([n % 200 + 20]) * {frame_size})\n")
+        self.process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, bufsize=0)
+
+
+@unittest.skipUnless(hasattr(os, "splice"), "os.splice (Linux)")
+class BackgroundSpliceTest(unittest.TestCase):
+    def test_frames_arrive_whole_and_in_order_around_a_fade(self):
+        feed = BackgroundFeed([Path("one"), Path("two")], "64x36", 10, fade_seconds=0.3)  # 3-frame fades
+        # The first video, the second, then the first again (warmed up ahead of the next switch).
+        decoders = iter([FakeDecoder(feed.frame_size, 20, 0), FakeDecoder(feed.frame_size, 200, 100),
+                         FakeDecoder(feed.frame_size, 20, 0)])
+        feed._start = lambda _background: next(decoders).process
+        feed.track_changed(Path("a"))
+        feed.track_changed(Path("b"))  # a switch is pending from the first frame
+        read_fd, write_fd = os.pipe()
+        thread = threading.Thread(target=self.stream, args=(feed, write_fd), daemon=True)
+        with mock.patch.object(os, "splice", wraps=os.splice) as splice:
+            thread.start()
+            with open(read_fd, "rb") as reader:
+                frames = [reader.read(feed.frame_size) for _frame in range(15)]
+            thread.join(timeout=5)
+
+        self.assertTrue(all(len(frame) == feed.frame_size for frame in frames))
+        for frame in frames:  # never torn: one value over the whole luma plane
+            self.assertEqual(frame[: feed.luma_size], bytes([frame[0]]) * feed.luma_size)
+        luma = [frame[0] for frame in frames]
+        self.assertEqual(luma[:3], [19, 18, 16])  # first video (20, 21, 22) fading to black (16)
+        self.assertEqual(luma[3:6], [51, 86, 122])  # second video (120, 121, 122) fading in
+        self.assertEqual(luma[6:], list(range(123, 132)))  # then spliced untouched
+        self.assertTrue(feed._splice)
+        self.assertGreaterEqual(splice.call_count, 9)  # the untouched frames went through the kernel
+
+    @staticmethod
+    def stream(feed, fd) -> None:
+        try:
+            feed.stream(fd, threading.Event())
+        except OSError:
+            pass  # the reader closed its end
+
+
+if __name__ == "__main__":
+    unittest.main()

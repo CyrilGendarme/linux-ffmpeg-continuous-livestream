@@ -39,6 +39,9 @@ class FakeDecoder:
     def wait(self) -> None:
         pass
 
+    def close(self) -> None:
+        pass
+
 
 class FakeFeed(BackgroundFeed):
     """Fake decoders; `hooks` maps a frame number to a callback run by the feed thread just after it reads that frame."""
@@ -47,6 +50,9 @@ class FakeFeed(BackgroundFeed):
 
     def __init__(self, names, hooks=None) -> None:
         super().__init__([Path(name) for name in names], SIZE, FPS)
+        # Every frame through _read_frame (the hooks count them): the fakes have no
+        # pipe to splice from. test_resilience.BackgroundSpliceTest covers splicing.
+        self._splice = False
         self.started = []
         self.hooks = hooks or {}
         self.reads = 0
