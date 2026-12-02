@@ -89,6 +89,7 @@ install_systemd() {
         "" \
         "[Service]" \
         "${common[@]}" \
+        "WorkingDirectory=$DIR/mediamtx" \
         "ExecStart=$DIR/mediamtx/mediamtx $DIR/mediamtx/mediamtx.yml" \
         "StandardOutput=append:$LOGDIR/mediamtx.log"
 
@@ -274,9 +275,10 @@ case "${1:-start}" in
             exit 1
         fi
 
+        # From its own folder: mediamtx.yml names offline.mp4 (and its log file)
+        # relative to the working directory.
         start_one mediamtx \
-            "$DIR/mediamtx/mediamtx" \
-            "$DIR/mediamtx/mediamtx.yml" || exit 1
+            bash -c 'cd "$1" && exec ./mediamtx mediamtx.yml' _ "$DIR/mediamtx" || exit 1
 
         sleep 3
 
