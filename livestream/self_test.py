@@ -194,7 +194,7 @@ def check_encoder_speed(config_path: Optional[str]) -> str:
 
     settings = parse_stream_args(["--config", config_path, "--rtmp-url", "-"])
     background = BackgroundFeed([prepare_background(settings)], settings.background_size, settings.video_fps)
-    overlay = OverlayFeed(overlay_fps(settings), 0.0, announce)
+    overlay = OverlayFeed(overlay_fps(settings), announce)
     overlay.renderer.on_track({"artist": "Self Test Artist", "title": "Self Test Title", "album": "Album", "year": "2026"}, None)
 
     process, background_fd, overlay_fds = start_encoder(

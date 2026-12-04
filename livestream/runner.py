@@ -108,9 +108,8 @@ class OverlayFeed:
     track change pre-rendered in the background (see livestream.prerender).
     """
 
-    def __init__(self, fps: float, fade_seconds: float, log: Callable[[str], None]) -> None:
+    def __init__(self, fps: float, log: Callable[[str], None]) -> None:
         self.fps = fps
-        self.fade_seconds = fade_seconds
         self.log = log
         self.renderer = OverlayRenderer(fps)
         self.prerenderer = Prerenderer(fps, self.renderer.cache, log)
@@ -173,7 +172,7 @@ class OverlayFeed:
             self.renderer.on_track(fields, cover, str(track), seed)
             self._events_applied += 1
             self._reported = False
-            self._current_end_frame = self.renderer.frame + max(0.0, duration - self.fade_seconds) * self.fps
+            self._current_end_frame = self.renderer.frame + max(0.0, duration) * self.fps
 
     def _maybe_prerender(self) -> None:
         """Once the current transition has finished, pre-render the next one."""
@@ -411,6 +410,9 @@ def start_encoder(stream_url: str, output_format: str, settings, realtime: bool 
     for fd in read_fds:
         enlarge_pipe(fd)  # raw video frames of 0.2 to 3.3 MB
     process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=read_fds)
+    # PCM audio: 64 KB is only 0.17 s; 1 MB is ~2.7 s more slack for the audio
+    # thread, which shares the interpreter with the overlay rendering.
+    enlarge_pipe(process.stdin.fileno())
     for fd in read_fds:
         os.close(fd)
     background_fd, *overlay_fds = (write for _read, write in pipes)
@@ -806,7 +808,7 @@ def main() -> int:
         health.start()
         if args.profile:
             announce(f"Using profile: {args.profile}")
-        overlay = OverlayFeed(overlay_fps(args), float(args.track_fade_seconds), announce)
+        overlay = OverlayFeed(overlay_fps(args), announce)
         live = LiveConfig(args, overlay)
 
         resume_state = ResumeState(Path(args.cache_dir).expanduser() / "resume.json", announce)
@@ -858,6 +860,7 @@ def main() -> int:
             on_upcoming=on_upcoming,
             prepare=prepare,
             start_seconds=resume_from[1] if resume_from else 0.0,
+            fade_out_seconds=float(args.track_fade_out_seconds),
         )
 
         # Everything allocated so far lives as long as the process: keep it out of

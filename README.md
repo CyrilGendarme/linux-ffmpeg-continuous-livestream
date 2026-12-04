@@ -108,12 +108,12 @@ grep -h WARNING logs/radio.log logs/switcher.log | sort -k3,4     # both logs, i
 | --- | --- |
 | `track-cut` | A track stopped before its end: decoder error, or a truncated/damaged file (decoded vs. expected length). |
 | `track-skipped` | A track was not played at all: its download failed, it could not be opened (e.g. no memory to start its decoder) or no audio could be decoded. |
-| `audio-error` | The audio mixer failed unexpectedly: it restarts on the next track instead of stopping the radio. |
+| `audio-error` | The audio mixer failed unexpectedly: it reopens the current track where it was (the next track if it fails twice at the same place) instead of stopping the radio. |
 | `music-folder` | The music folder is missing or empty: retried every 30 s. |
 | `resume-skipped` | The radio restarted at the same place 3 times: it starts a new track instead of resuming that one. |
 | `bucket-download` | Downloading a track from the bucket failed (network, keys, missing object): the track is skipped. |
 | `bucket-storage` | The R2 bucket is close to the 10 GB free storage. |
-| `slow-next-track` | Opening the next track took over 2 s (download or disk); the radio may have frozen meanwhile. |
+| `slow-next-track` | The next track (opened 20 s before the current one ends) was still not ready over 2 s after it ended (download or disk); the radio may have frozen meanwhile. |
 | `radio-restart` | The radio encoder died or stalled and was restarted. The audio still inside it (a few seconds) is played again, so nothing is skipped; the line says where the track resumes, and how much was lost if it was more than the 15 s kept for this. |
 | `radio-freeze` / `radio-freeze-end` | The radio produced no frame for 2 s; the second line gives the freeze's total length. |
 | `radio-slow` / `radio-slow-end` | The radio ran below 95% of real time over 10 s (CPU too slow): the stream falls behind and will stutter. |

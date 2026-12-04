@@ -15,6 +15,7 @@
   "takeover_delay": 1.0,
   "release_timeout": 3.0,
   "restart_delay": 2.0,
+  "track_fade_out_seconds": 5.0,
   "track_fade_seconds": 3.0,
   "video_bitrate": "2000k",
   "video_fps": 30,
