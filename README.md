@@ -80,6 +80,10 @@ passwordless sudo:
 sudo systemctl restart radio.target         # or stop / status
 ```
 
+The logs in `logs/` are rotated by an hourly systemd timer: daily, or as soon as one is over 20 MB, 14
+compressed rotations kept, without restarting anything. `install-systemd` sets it up; with the nohup pipeline run
+`./radiofull-headless.sh install-logrotate` once (`uninstall-logrotate` removes it; `status` shows it).
+
 If the radio process itself restarts (crash, out-of-memory kill, deploy, restart), it carries on with the track
 that was playing, 8 s before where it stopped, instead of starting a new random one (`cache_dir/resume.json`;
 not after 15 minutes off, nor more than 3 times at the same place).
