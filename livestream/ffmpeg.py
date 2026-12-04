@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlsplit
 
-from .overlay import CANVAS_H, CENTER_H, CENTER_W, CENTER_Y, COUNTDOWN_H, COUNTDOWN_W, COUNTDOWN_Y, PANEL_W, PANEL_X
+from .overlay import CANVAS_H, COUNTDOWN_H, COUNTDOWN_W, COUNTDOWN_Y, PANEL_W, PANEL_X, TITLE_H, TITLE_W
 
 
 # Raw PCM format exchanged between track decoders, the Python mixer and the encoder.
@@ -16,7 +16,7 @@ PCM_CHANNELS = 2
 # (FFmpeg logs "Thread message queue blocking" once per input; that is expected).
 # Larger queues let encoding ride out short stalls on the Python side
 # (GC, prerendering, disk) at the cost of overlay latency and memory:
-# 2 s of overlay frames is ~170 MB across the three overlay inputs at 30 fps
+# 2 s of overlay frames is ~200 MB across the three overlay inputs at 30 fps
 # (overlay_fps lowers both the memory and the piping);
 # 256 PCM packets (1024 samples each) is ~5 s of audio.
 OVERLAY_QUEUE_SECONDS = 2.0
@@ -199,7 +199,7 @@ def build_ffmpeg_command(
     scale_bg = "null" if settings.background_size == LAYOUT_SIZE else f"scale={LAYOUT_SIZE.replace('x', ':')}:flags=bilinear"
     video = (
         f"[0:v]{scale_bg}[bg];"
-        f"[bg][2:v]overlay=0:{CENTER_Y}:format=yuv420[withtitle];"
+        f"[bg][2:v]overlay=0:0:format=yuv420[withtitle];"
         f"[withtitle][1:v]overlay={PANEL_X}:0:format=yuv420[withpanel];"
         f"[withpanel][3:v]overlay=0:{COUNTDOWN_Y}:format=yuv420"
         + scale_out
@@ -251,7 +251,7 @@ def build_ffmpeg_command(
         "-pix_fmt",
         "yuva420p",
         "-video_size",
-        f"{CENTER_W}x{CENTER_H}",
+        f"{TITLE_W}x{TITLE_H}",
         "-framerate",
         overlay_rate,
         "-i",

@@ -1,7 +1,8 @@
 """Faithful Python replica of the OBS browser overlays used in the MAIN_RADIO scene.
 
   * submodules/obscustomsetup/now_playing.html   -> right-hand panel (RGBA, 256x1080)
-  * submodules/obscustomsetup/typewriter_radio.html -> centre "decoding" title (alpha mask)
+  * submodules/obscustomsetup/typewriter_radio.html -> centre "decoding" title over the
+    TYPEWRITER scene's "Dark Background" (full canvas, RGBA)
   * submodules/obscustomsetup/countdown.html     -> bottom-left "starting soon" countdown (RGBA)
 
 Layout values come from the CSS (style.css, style_now_playing.css,
@@ -35,13 +36,17 @@ CANVAS_W, CANVAS_H = 1920, 1080
 PANEL_W = 256  # #now-playing-container-wrapper width
 PANEL_X = CANVAS_W - PANEL_W
 CENTER_W = CANVAS_W - PANEL_W  # .word-radio-wrapper: calc(100% - 256px)
-CENTER_Y, CENTER_H = 140, 800  # region sent to FFmpeg for the centre title (8 lines of 100px)
+# The centre title is sent to FFmpeg as a full canvas, like OBS's TYPEWRITER scene:
+# its dark backdrop covers the background everywhere, under the panel and countdown too.
+TITLE_W, TITLE_H = CANVAS_W, CANVAS_H
 COUNTDOWN_W, COUNTDOWN_H = 480, 200  # region sent to FFmpeg for the countdown, at the bottom-left corner
 COUNTDOWN_Y = CANVAS_H - COUNTDOWN_H
 
 WHITE = (255, 255, 255, 255)
 RED = (0xC3, 0x15, 0x30, 255)  # .red-text
 BOX = (0x11, 0x11, 0x11, 255)  # background-color: #111
+# Music_Scenes.json, TYPEWRITER scene, "Dark Background" color source: 0xEB111111 (ABGR).
+BACKDROP_GREY, BACKDROP_ALPHA = 0x11, 0xEB
 
 CURSOR = "|"
 HIDDEN_CURSOR = " "  # NBSP
@@ -530,6 +535,12 @@ class TypewriterTitle:
     FRAME_DELAY = 110
     RANDOM_UNDERSCORE_CHANCE = 0.45
     CLEAR_AFTER_MS = 7500
+    # The "Typewriter Radio" macro fades the "Dark Background" item in and out over 1s.
+    BACKDROP_FADE_MS = 1000
+    # Between the macro's timing (title 1.5s after the backdrop, backdrop kept ~3s
+    # after the title clears) and none: the backdrop leads, then lingers a little.
+    TITLE_DELAY_MS = 750
+    BACKDROP_HOLD_MS = 2000
 
     def __init__(self, sched: Scheduler) -> None:
         self.sched = sched
@@ -538,7 +549,43 @@ class TypewriterTitle:
         self.radius = 0.0
         self.solved: List[bool] = []
         self.clear_timer: Optional[int] = None
+        self.start_timer: Optional[int] = None
+        self._backdrop = (0.0, 0.0, 0.0, 0.0)  # from, to, start_ms, duration_ms
+        self._backdrop_timer: Optional[int] = None
         self._step()  # "optional initial animation"
+
+    # -- dark backdrop -------------------------------------------------------
+    def backdrop_opacity(self) -> float:
+        start_value, end_value, start, duration = self._backdrop
+        if duration <= 0 or self.sched.now >= start + duration:
+            return end_value
+        progress = max(0.0, (self.sched.now - start) / duration)
+        return start_value + (end_value - start_value) * _css_ease(progress)
+
+    def backdrop_alpha(self) -> int:
+        """Alpha (0-255) of the dark backdrop for the current frame."""
+        return round(BACKDROP_ALPHA * self.backdrop_opacity())
+
+    def _fade_backdrop(self, target: float, delay: float = 0.0) -> None:
+        """Fade towards `target` over BACKDROP_FADE_MS, starting `delay` ms from now.
+
+        A later call replaces a fade still pending or running.
+        """
+        if self._backdrop_timer is not None:
+            self.sched.clear(self._backdrop_timer)
+        current = self.backdrop_opacity()
+        start = self.sched.now + delay
+        self._backdrop = (current, target, start, self.BACKDROP_FADE_MS)
+
+        # Keeps the scheduler busy until the fade ends, so settled() means a still frame.
+        def done() -> None:
+            self._backdrop_timer = None
+
+        self._backdrop_timer = self.sched.set_timeout(delay + self.BACKDROP_FADE_MS, done)
+
+    def set_backdrop(self, opacity: float) -> None:
+        """Set the backdrop opacity without a fade (restoring a snapshot)."""
+        self._backdrop = (opacity, opacity, 0.0, 0.0)
 
     def _schedule_clear(self) -> None:
         if self.clear_timer is not None:
@@ -550,17 +597,33 @@ class TypewriterTitle:
             self.solved = []
             self.radius = 0.0
             self.clear_timer = None
+            self._fade_backdrop(0.0, delay=self.BACKDROP_HOLD_MS)
 
         self.clear_timer = self.sched.set_timeout(self.CLEAR_AFTER_MS, clear)
 
     def show(self, word: str) -> None:
-        """resetAnimation()."""
-        self.final_word = word.upper()
-        self.radius = 0.0
-        self.solved = [False] * len(self.final_word)
+        """Fade the backdrop in, then resetAnimation() TITLE_DELAY_MS later."""
+        # Blank now; an animation still running stops at its next step.
+        self.final_word = ""
+        self.solved = []
         self.element.text = ""
-        self._schedule_clear()
-        self._step()
+        if self.clear_timer is not None:
+            self.sched.clear(self.clear_timer)
+            self.clear_timer = None
+        if self.start_timer is not None:
+            self.sched.clear(self.start_timer)
+        self._fade_backdrop(1.0)
+
+        def start() -> None:
+            self.start_timer = None
+            self.final_word = word.upper()
+            self.radius = 0.0
+            self.solved = [False] * len(self.final_word)
+            self.element.text = ""
+            self._schedule_clear()
+            self._step()
+
+        self.start_timer = self.sched.set_timeout(self.TITLE_DELAY_MS, start)
 
     def _render(self) -> None:
         length = len(self.final_word)
@@ -589,18 +652,27 @@ class TypewriterTitle:
         delay = max(min((self.FRAME_DELAY / length) * 12, self.FRAME_DELAY), self.FRAME_DELAY / 2)
         self.sched.set_timeout(delay, self._step)
 
-    def render(self) -> Image.Image:
-        """Alpha mask of the centre region (white text), CENTER_W x CENTER_H at y=CENTER_Y."""
-        mask = Image.new("L", (CENTER_W, CENTER_H), 0)
+    def render_mask(self) -> Image.Image:
+        """Alpha mask of the white title text, TITLE_W x TITLE_H (full canvas)."""
+        mask = Image.new("L", (TITLE_W, TITLE_H), 0)
         lines = wrap(WORD, self.element.text, CENTER_W - 40)  # .word padding 0 20px
         if not lines:
             return mask
         draw = ImageDraw.Draw(mask)
-        top = CANVAS_H / 2 - len(lines) * WORD.line_height / 2 - CENTER_Y
+        top = CANVAS_H / 2 - len(lines) * WORD.line_height / 2
         for line in lines:
             draw_line(draw, WORD, CENTER_W / 2 - _width(WORD, line) / 2, top, line, fill=255)
             top += WORD.line_height
         return mask
+
+    def render(self, backdrop_alpha: Optional[int] = None) -> Image.Image:
+        """The title over its dark backdrop, as a full-canvas RGBA image."""
+        if backdrop_alpha is None:
+            backdrop_alpha = self.backdrop_alpha()
+        text = Image.new("RGBA", (TITLE_W, TITLE_H), (255, 255, 255, 0))
+        text.putalpha(self.render_mask())
+        backdrop = Image.new("RGBA", (TITLE_W, TITLE_H), (BACKDROP_GREY,) * 3 + (backdrop_alpha,))
+        return Image.alpha_composite(backdrop, text)
 
 
 class Countdown:
@@ -646,8 +718,10 @@ class Countdown:
 # BT.601 limited range, like FFmpeg's own RGB -> YUV conversion.
 _LIMITED_Y = [16 + round(v * 219 / 255) for v in range(256)]
 _LIMITED_C = [128 + round((v - 128) * 224 / 255) for v in range(256)]
-# The title is white text: constant Y/U/V planes, the mask is its alpha.
-_TITLE_PLANES = bytes([235]) * (CENTER_W * CENTER_H) + bytes([128]) * (CENTER_W * CENTER_H // 2)
+# The title is white text over a grey backdrop: neutral chroma everywhere.
+_TITLE_CHROMA = bytes([128]) * (TITLE_W * TITLE_H // 2)
+_TITLE_WHITE = bytes([235]) * (TITLE_W * TITLE_H)
+_TITLE_EMPTY = bytes(TITLE_W * TITLE_H) + _TITLE_CHROMA + bytes(TITLE_W * TITLE_H)
 
 
 def to_yuva420p(image: Image.Image) -> bytes:
@@ -661,9 +735,15 @@ def to_yuva420p(image: Image.Image) -> bytes:
     ))
 
 
-def title_yuva420p(mask: Image.Image) -> bytes:
-    """Raw yuva420p frame of the white centre title from its alpha mask."""
-    return _TITLE_PLANES + mask.tobytes()
+def title_yuva420p(title: "TypewriterTitle", backdrop_alpha: int) -> bytes:
+    """Raw yuva420p frame of the centre title over its backdrop (full canvas)."""
+    if backdrop_alpha <= 0:
+        if not title.element.text:
+            return _TITLE_EMPTY
+        # White text alone: constant luma, the mask is its alpha.
+        return _TITLE_WHITE + _TITLE_CHROMA + title.render_mask().tobytes()
+    image = title.render(backdrop_alpha)
+    return image.getchannel("R").point(_LIMITED_Y).tobytes() + _TITLE_CHROMA + image.getchannel("A").tobytes()
 
 
 def display_text(fields: Dict[str, str]) -> str:
@@ -728,6 +808,7 @@ class OverlayRenderer:
             "cover": _image_payload(self.panel.cover_image),
             "cover_background": self.panel.cover_background,
             "cover_opacity": self.panel.cover_opacity(),
+            "backdrop_opacity": self.title.backdrop_opacity(),
         }
 
     @classmethod
@@ -742,6 +823,7 @@ class OverlayRenderer:
         renderer.panel.cover_background = state["cover_background"]
         opacity = state["cover_opacity"]
         renderer.panel._opacity = (opacity, opacity, 0.0, 0.0)
+        renderer.title.set_backdrop(state.get("backdrop_opacity", 0.0))
         # The live renderer applies an event between frames, then advances one frame.
         renderer.frame = 1
         return renderer
@@ -757,12 +839,12 @@ class OverlayRenderer:
         )
 
     def title_key(self) -> tuple:
-        return ("title", self.title.element.text)
+        return ("title", self.title.element.text, self.title.backdrop_alpha())
 
     def render_key(self, key: tuple) -> bytes:
         if key[0] == "panel":
             return to_yuva420p(self.panel.render())
-        return title_yuva420p(self.title.render())
+        return title_yuva420p(self.title, key[2])
 
     def advance(self) -> None:
         self.sched.advance_to(self.frame * 1000.0 / self.fps)
