@@ -20,6 +20,16 @@ PIPELINE_OOM_SCORE_ADJ=-900
 SYSTEMD_DIR=/etc/systemd/system
 SYSTEMD_UNITS=(radio-mediamtx.service radio-radio.service radio-switcher.service)
 
+# Log rotation: its own logrotate config, run every hour by its own timer
+# (the distribution's daily run would let a flood of errors fill the disk
+# within a day). copytruncate: the components keep their log files open in
+# append mode, so they are rotated without restarting anything.
+LOGROTATE_CONF=/etc/radio-livestream.logrotate
+LOGROTATE_STATE=/var/lib/logrotate/radio-livestream.status
+LOGROTATE_UNITS=(radio-logrotate.service radio-logrotate.timer)
+LOG_MAX_SIZE=20M  # rotated as soon as a log is bigger than this (checked hourly)
+LOG_KEEP=14       # rotations kept, compressed: at most ~15 x 20 MB per log
+
 # Best effort for the nohup launcher: needs passwordless sudo (the systemd
 # units installed by "install-systemd" set this up without it).
 prioritize() {
@@ -47,6 +57,78 @@ write_unit() {
     local file="$1"
     shift
     printf '%s\n' "$@" | sudo tee "$SYSTEMD_DIR/$file" >/dev/null
+}
+
+install_logrotate() {
+    local user group
+    user="$(id -un)"
+    group="$(id -gn)"
+
+    if ! command -v logrotate >/dev/null; then
+        echo "logrotate is not installed: sudo apt install logrotate, then run '$0 install-logrotate'."
+        return 1
+    fi
+    printf '%s\n' \
+        "# Installed by $DIR/radiofull-headless.sh install-logrotate" \
+        "$LOGDIR/*.log {" \
+        "    su $user $group" \
+        "    daily" \
+        "    maxsize $LOG_MAX_SIZE" \
+        "    rotate $LOG_KEEP" \
+        "    compress" \
+        "    delaycompress" \
+        "    copytruncate" \
+        "    dateext" \
+        "    dateformat -%Y%m%d-%H%M%S" \
+        "    missingok" \
+        "    notifempty" \
+        "}" | sudo tee "$LOGROTATE_CONF" >/dev/null || return 1
+    sudo chmod 644 "$LOGROTATE_CONF"
+    sudo logrotate -d -s "$LOGROTATE_STATE" "$LOGROTATE_CONF" >/dev/null 2>&1 || {
+        echo "ERROR: logrotate rejects $LOGROTATE_CONF; check it with: sudo logrotate -d $LOGROTATE_CONF"
+        return 1
+    }
+
+    write_unit radio-logrotate.service \
+        "[Unit]" \
+        "Description=Radio livestream: rotate the logs in $LOGDIR" \
+        "" \
+        "[Service]" \
+        "Type=oneshot" \
+        "Nice=19" \
+        "IOSchedulingClass=idle" \
+        "ExecStart=$(command -v logrotate) -s $LOGROTATE_STATE $LOGROTATE_CONF"
+
+    write_unit radio-logrotate.timer \
+        "[Unit]" \
+        "Description=Radio livestream: rotate the logs every hour" \
+        "" \
+        "[Timer]" \
+        "OnCalendar=hourly" \
+        "RandomizedDelaySec=5min" \
+        "Persistent=true" \
+        "" \
+        "[Install]" \
+        "WantedBy=timers.target"
+
+    sudo systemctl daemon-reload || return 1
+    sudo systemctl enable --now radio-logrotate.timer || return 1
+    echo "Log rotation installed: $LOGDIR/*.log, checked hourly, rotated daily or above $LOG_MAX_SIZE, $LOG_KEEP kept."
+}
+
+uninstall_logrotate() {
+    sudo systemctl disable --now radio-logrotate.timer 2>/dev/null || true
+    local unit
+    for unit in "${LOGROTATE_UNITS[@]}"; do
+        sudo rm -f "$SYSTEMD_DIR/$unit"
+    done
+    sudo rm -f "$LOGROTATE_CONF" "$LOGROTATE_STATE"
+    sudo systemctl daemon-reload
+    echo "Log rotation removed: the logs in $LOGDIR grow again without limit."
+}
+
+logrotate_installed() {
+    systemctl is-enabled --quiet radio-logrotate.timer 2>/dev/null
 }
 
 install_systemd() {
@@ -123,6 +205,7 @@ install_systemd() {
     sudo systemctl daemon-reload || return 1
     sudo systemctl enable radio.target || return 1  # it pulls in the three services
     sudo systemctl restart radio.target || return 1
+    install_logrotate || echo "WARNING: the logs are not rotated (see above)."
     echo
     echo "Installed: the pipeline now runs under systemd and starts at boot."
     echo "  sudo systemctl restart radio.target   # or stop / status"
@@ -298,6 +381,9 @@ case "${1:-start}" in
         echo "They will restart automatically if they exit."
         echo "Disconnecting from SSH or RDP will not stop them."
         echo "Logs: $LOGDIR/"
+        if ! logrotate_installed; then
+            echo "WARNING: the logs are not rotated and grow without limit: run '$0 install-logrotate' once."
+        fi
         ;;
 
     stop)
@@ -318,7 +404,15 @@ case "${1:-start}" in
         ;;
 
     uninstall-systemd)
-        uninstall_systemd
+        uninstall_systemd  # log rotation stays: the nohup pipeline writes the same logs
+        ;;
+
+    install-logrotate)
+        install_logrotate
+        ;;
+
+    uninstall-logrotate)
+        uninstall_logrotate
         ;;
 
     status)
@@ -342,6 +436,13 @@ case "${1:-start}" in
         done
 
         echo
+        if logrotate_installed; then
+            echo "Log rotation: installed (hourly check, $LOG_MAX_SIZE max, $LOG_KEEP kept); logs use $(du -sh "$LOGDIR" | cut -f1)"
+        else
+            echo "Log rotation: NOT installed ('$0 install-logrotate'); logs use $(du -sh "$LOGDIR" | cut -f1)"
+        fi
+
+        echo
         echo "RTMP port:"
         ss -lnt 2>/dev/null | grep ':1935' || true
 
@@ -356,11 +457,11 @@ case "${1:-start}" in
             echo "Usage: $0 logs mediamtx|radio|switcher"
             exit 1
         fi
-        tail -n 100 -f "$LOGDIR/$name.log"
+        tail -n 100 -F "$LOGDIR/$name.log"
         ;;
 
     *)
-        echo "Usage: $0 {start|stop|restart|status|logs|install-systemd|uninstall-systemd}"
+        echo "Usage: $0 {start|stop|restart|status|logs|install-systemd|uninstall-systemd|install-logrotate|uninstall-logrotate}"
         exit 1
         ;;
 esac

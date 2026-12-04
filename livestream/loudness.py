@@ -9,11 +9,12 @@ the library is measured in the background, one file at a time.
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional
+
+from .ffmpeg import low_priority
 
 PEAK_CEILING_DB = -1.0  # never push a track's true peak above -1 dBTP
 
@@ -28,13 +29,11 @@ def _cache_key(track: Path) -> str:
 
 def measure(track: Path) -> Optional[Dict[str, float]]:
     """Return {"integrated": LUFS, "true_peak": dBTP}, or None if the track can't be measured."""
-    cmd = [
+    cmd = low_priority([  # lowest CPU and disk priority: never competes with the stream
         "ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-threads", "1",
         "-i", str(track), "-map", "0:a:0", "-vn",
         "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-",
-    ]
-    if shutil.which("nice"):
-        cmd = ["nice", "-n", "19", *cmd]
+    ])
     proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
     summary = proc.stderr[proc.stderr.rfind("Summary:"):]
     integrated = _INTEGRATED.search(summary)

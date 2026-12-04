@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from array import array
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -57,23 +58,142 @@ class PlaylistSurvivesErrorsTest(unittest.TestCase):
         self.assertEqual(len(skipped), 1, log)
         self.assertIn("a.mp3 could not be opened", skipped[0])
 
-    def test_mixer_error_continues_with_the_next_track(self):
+    def test_mixer_error_reopens_the_current_track_where_it_was(self):
         reads = []
         real_read = audio_feed.TrackDecoder.read
 
         def read(decoder, frames):
             reads.append(decoder.track)
-            if decoder.track == self.a and reads.count(self.a) == 3:  # mid-track
+            if decoder.track == self.a and reads.count(self.a) == 6:  # mid-track
                 raise RuntimeError("boom")
             return real_read(decoder, frames)
 
         log = []
         feeder = AudioFeeder(iter([self.a, self.b]), 0.5, log.append)
         with mock.patch.object(audio_feed.TrackDecoder, "read", read):
-            self.assertEqual(play(feeder), [self.a, self.b])
+            self.assertEqual(play(feeder), [self.a, self.b])  # a is not announced twice
         errors = [line for line in log if "audio-error" in line]
         self.assertEqual(len(errors), 1, log)
         self.assertIn("during a.mp3", errors[0])
+        self.assertIn("reopening a.mp3 at", errors[0])
+        self.assertTrue([line for line in log if line.startswith("Resuming a.mp3 at")], log)
+        self.assertAlmostEqual(feeder.frames_written / 48000, 4.0, delta=0.15)  # nothing skipped
+
+    def test_second_error_at_the_same_place_skips_the_track(self):
+        real_read = audio_feed.TrackDecoder.read
+
+        def read(decoder, frames):
+            if decoder.track == self.a and decoder.start_seconds == 0 and decoder.frames_read >= 48000:
+                raise RuntimeError("boom")  # always at 1 s
+            if decoder.track == self.a and decoder.start_seconds > 0 and decoder.frames_read >= 9600:
+                raise RuntimeError("boom again")  # and again soon after it is reopened
+            return real_read(decoder, frames)
+
+        log = []
+        feeder = AudioFeeder(iter([self.a, self.b]), 0.0, log.append)
+        with mock.patch.object(audio_feed.TrackDecoder, "read", read):
+            self.assertEqual(play(feeder), [self.a, self.b])
+        errors = [line for line in log if "audio-error" in line]
+        self.assertEqual(len(errors), 2, log)
+        self.assertIn("reopening a.mp3", errors[0])
+        self.assertIn("continuing with the next track", errors[1])
+
+
+class FadeTest(unittest.TestCase):
+    def test_tracks_fade_out_then_in_without_overlapping(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a, b = Path(folder) / "a.wav", Path(folder) / "b.wav"
+            make_track(a, 3)
+            make_track(b, 3)
+            sink = io.BytesIO()
+            feeder = AudioFeeder(iter([a, b]), 0.5, print, fade_out_seconds=1.0)
+            self.assertTrue(feeder.feed(sink, lambda _track: None, threading.Event()))
+        samples = array("f")
+        samples.frombytes(sink.getvalue())
+        left = samples[::2]
+        self.assertEqual(len(left), 6 * 48000)  # 3 s + 3 s: nothing overlaps, nothing is dropped
+
+        def level(start: float) -> float:  # peak over 50 ms
+            first = int(start * 48000)
+            return max(abs(value) for value in left[first:first + 2400])
+
+        full = level(1.5)
+        self.assertLess(level(0.0), 0.15 * full)  # a fades in
+        self.assertAlmostEqual(level(2.0), full, delta=0.05 * full)  # its fade-out starts at 2 s
+        self.assertLess(level(2.5), 0.6 * full)
+        self.assertLess(level(2.95), 0.1 * full)  # silent at the end of a
+        self.assertLess(level(3.0), 0.15 * full)  # b starts silent
+        self.assertAlmostEqual(level(3.6), full, delta=0.05 * full)  # and is at full volume after 0.5 s
+
+
+@mock.patch.object(audio_feed, "PREPARE_AHEAD_SECONDS", 1.5)
+class PrepareAheadTest(unittest.TestCase):
+    def test_next_track_is_ready_before_the_current_one_ends(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a, b = Path(folder) / "a.wav", Path(folder) / "b.wav"
+            make_track(a, 4)
+            make_track(b, 1)
+            seen = {}
+
+            def prepare(track):
+                if track == b:  # where a stood when b's download was waited for
+                    seen["current"], seen["written"] = feeder.current_track, feeder.track_frames_written
+                return True
+
+            feeder = AudioFeeder(iter([a, b]), 0.0, print, prepare=prepare, fade_out_seconds=0.5)
+            self.assertEqual(play(feeder), [a, b])
+        self.assertEqual(seen["current"], a)
+        self.assertLess(seen["written"], 4 * 48000 - 0.4 * 48000)  # a still had its fade-out to play
+
+
+class OneFeederAtATimeTest(unittest.TestCase):
+    def test_a_new_encoder_waits_for_the_old_feed_instead_of_skipping(self):
+        """An encoder restart while the mixer waits for the next track's download skipped tracks."""
+        with tempfile.TemporaryDirectory() as folder:
+            tracks = [Path(folder) / f"{name}.wav" for name in "abc"]
+            for track in tracks:
+                make_track(track, 1)
+            downloaded = threading.Event()
+            log = []
+            feeder = AudioFeeder(iter(tracks), 0.0, log.append,
+                                 prepare=lambda track: track != tracks[1] or downloaded.wait(10))
+
+            class DeadAfter(io.BytesIO):
+                broken = False
+
+                def write(self, data):
+                    if self.broken:
+                        raise BrokenPipeError
+                    return super().write(data)
+
+            old_started, new_started, stop_old, old_sink = [], [], threading.Event(), DeadAfter()
+            old = threading.Thread(target=self.feed, args=(feeder, old_sink, old_started, stop_old))
+            old.start()
+            deadline = time.monotonic() + 5
+            while feeder.frames_written < 48000 and time.monotonic() < deadline:
+                time.sleep(0.05)  # a played in full; the mixer now waits for b
+            stop_old.set()
+            old_sink.broken = True  # the encoder died
+            old.join(1)
+            self.assertTrue(old.is_alive())  # still waiting for b
+            new = threading.Thread(target=self.feed, args=(feeder, io.BytesIO(), new_started, threading.Event()))
+            new.start()
+            time.sleep(0.5)
+            downloaded.set()
+            new.join(10)
+            old.join(10)
+        # The old feed sees b start and returns; the new one (re)announces it: nothing is skipped.
+        self.assertEqual([track.name for track in old_started], ["a.wav", "b.wav"], log)
+        self.assertEqual([track.name for track in new_started], ["b.wav", "c.wav"], log)
+        self.assertAlmostEqual(feeder.frames_written / 48000, 3.0, delta=0.15)
+        self.assertFalse([line for line in log if "audio-error" in line], log)
+
+    @staticmethod
+    def feed(feeder, sink, started, stop) -> None:
+        try:
+            feeder.feed(sink, started.append, stop)
+        except BrokenPipeError:
+            pass
 
 
 class StartOffsetTest(unittest.TestCase):
