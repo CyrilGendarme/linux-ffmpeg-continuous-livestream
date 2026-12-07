@@ -5,10 +5,97 @@ set -u
 DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 cd "$DIR" || exit 1
 
-RUNDIR="$DIR/.radiofull"
-LOGDIR="$DIR/logs"
+# Independent streams on one machine: "--instance NAME" before the command
+# runs the stream configured in config.NAME.json (its "instance" must be NAME),
+# with its own MediaMTX, ports, cache, logs, PID files and systemd units.
+# "--all" runs the command for the main stream and every config.*.json.
+INSTANCE=""
+ALL=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -i|--instance)
+            INSTANCE="${2:-}"
+            shift 2 || { echo "Usage: $0 --instance NAME COMMAND"; exit 1; }
+            ;;
+        --all)
+            ALL=1
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [[ -n "$INSTANCE" && ! "$INSTANCE" =~ ^[a-z0-9][a-z0-9_-]{0,30}$ ]]; then
+    echo "Instance names use lowercase letters, digits, - and _: $INSTANCE"
+    exit 1
+fi
+
+# The named instances: one config.NAME.json each.
+list_instances() {
+    local file name
+    for file in "$DIR"/config.*.json; do
+        [[ -f "$file" ]] || continue
+        name="$(basename "$file" .json)"
+        name="${name#config.}"
+        [[ "$name" == "example" ]] && continue  # config.example.json is a template
+        [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,30}$ ]] && echo "$name"
+    done
+}
+
+if [[ "$ALL" == 1 ]]; then
+    case "${1:-}" in
+        start|stop|restart|status|install-systemd|uninstall-systemd) ;;
+        *) echo "--all works with start, stop, restart, status, install-systemd and uninstall-systemd"; exit 1 ;;
+    esac
+    rc=0
+    echo "=== main stream (config.json) ==="
+    "$0" "$@" || rc=1
+    for name in $(list_instances); do
+        echo
+        echo "=== instance $name (config.$name.json) ==="
+        "$0" --instance "$name" "$@" || rc=1
+    done
+    exit "$rc"
+fi
+
+if [[ -z "$INSTANCE" ]]; then
+    CONFIG="$DIR/config.json"
+    RUNDIR="$DIR/.radiofull"
+    LOGDIR="$DIR/logs"
+    UNIT_PREFIX="radio"
+else
+    CONFIG="$DIR/config.$INSTANCE.json"
+    RUNDIR="$DIR/.radiofull/$INSTANCE"
+    LOGDIR="$DIR/logs/$INSTANCE"
+    UNIT_PREFIX="radio-$INSTANCE"
+fi
+LOGROOT="$DIR/logs"  # log rotation covers every instance
 
 mkdir -p "$RUNDIR" "$LOGDIR"
+
+# Ports and paths of this instance (writes a named instance's MediaMTX config).
+load_instance() {
+    if [[ ! -f "$CONFIG" ]]; then
+        echo "Config not found: $CONFIG"
+        return 1
+    fi
+    local values
+    values="$(python3 -m livestream.instance --config "$CONFIG" shell)" || return 1
+    local INSTANCE_LABEL="" MEDIAMTX_DIR="" MEDIAMTX_CONFIG="" RTMP_PORT="" RADIO_URL="" CACHE_DIR=""
+    eval "$(sed 's/^INSTANCE=/INSTANCE_LABEL=/' <<< "$values")"
+    if [[ "$INSTANCE_LABEL" != "${INSTANCE:-main}" ]]; then
+        echo "$CONFIG sets instance '${INSTANCE_LABEL}', expected '${INSTANCE:-main}'"
+        [[ -z "$INSTANCE" ]] && echo "  (the main config.json must not set \"instance\")"
+        [[ -n "$INSTANCE" ]] && echo "  (set \"instance\": \"$INSTANCE\" and a free \"mediamtx_port_offset\" in it)"
+        return 1
+    fi
+    I_MEDIAMTX_DIR="$MEDIAMTX_DIR"
+    I_MEDIAMTX_CONFIG="$MEDIAMTX_CONFIG"
+    I_RTMP_PORT="$RTMP_PORT"
+    I_RADIO_URL="$RADIO_URL"
+}
 
 # Priority of the pipeline over everything else on the machine (apt, backups,
 # a shell session...), and protection from the out-of-memory killer, which
@@ -18,7 +105,8 @@ mkdir -p "$RUNDIR" "$LOGDIR"
 PIPELINE_NICE=-10
 PIPELINE_OOM_SCORE_ADJ=-900
 SYSTEMD_DIR=/etc/systemd/system
-SYSTEMD_UNITS=(radio-mediamtx.service radio-radio.service radio-switcher.service)
+TARGET="$UNIT_PREFIX.target"
+SYSTEMD_UNITS=("$UNIT_PREFIX-mediamtx.service" "$UNIT_PREFIX-radio.service" "$UNIT_PREFIX-switcher.service")
 
 # Log rotation: its own logrotate config, run every hour by its own timer
 # (the distribution's daily run would let a flood of errors fill the disk
@@ -50,7 +138,7 @@ prioritize() {
 }
 
 systemd_active() {
-    systemctl is-active --quiet radio.target 2>/dev/null
+    systemctl is-active --quiet "$TARGET" 2>/dev/null
 }
 
 write_unit() {
@@ -70,7 +158,7 @@ install_logrotate() {
     fi
     printf '%s\n' \
         "# Installed by $DIR/radiofull-headless.sh install-logrotate" \
-        "$LOGDIR/*.log {" \
+        "$LOGROOT/*.log $LOGROOT/*/*.log {" \
         "    su $user $group" \
         "    daily" \
         "    maxsize $LOG_MAX_SIZE" \
@@ -91,7 +179,7 @@ install_logrotate() {
 
     write_unit radio-logrotate.service \
         "[Unit]" \
-        "Description=Radio livestream: rotate the logs in $LOGDIR" \
+        "Description=Radio livestream: rotate the logs in $LOGROOT" \
         "" \
         "[Service]" \
         "Type=oneshot" \
@@ -113,7 +201,7 @@ install_logrotate() {
 
     sudo systemctl daemon-reload || return 1
     sudo systemctl enable --now radio-logrotate.timer || return 1
-    echo "Log rotation installed: $LOGDIR/*.log, checked hourly, rotated daily or above $LOG_MAX_SIZE, $LOG_KEEP kept."
+    echo "Log rotation installed: $LOGROOT/*.log and $LOGROOT/*/*.log, checked hourly, rotated daily or above $LOG_MAX_SIZE, $LOG_KEEP kept."
 }
 
 uninstall_logrotate() {
@@ -124,7 +212,7 @@ uninstall_logrotate() {
     done
     sudo rm -f "$LOGROTATE_CONF" "$LOGROTATE_STATE"
     sudo systemctl daemon-reload
-    echo "Log rotation removed: the logs in $LOGDIR grow again without limit."
+    echo "Log rotation removed: the logs in $LOGROOT grow again without limit."
 }
 
 logrotate_installed() {
@@ -135,9 +223,10 @@ install_systemd() {
     local user python
     user="$(id -un)"
     python="$(command -v python3)"
+    load_instance || return 1
 
     echo "Stopping the nohup pipeline (if running)..."
-    "$0" stop >/dev/null
+    if [[ -n "$INSTANCE" ]]; then "$0" --instance "$INSTANCE" stop >/dev/null; else "$0" stop >/dev/null; fi
 
     local common=(
         "User=$user"
@@ -153,69 +242,69 @@ install_systemd() {
         "StandardError=inherit"
     )
 
-    write_unit radio.target \
+    write_unit "$TARGET" \
         "[Unit]" \
-        "Description=Radio livestream pipeline (MediaMTX, radio, switcher)" \
+        "Description=Radio livestream pipeline ${INSTANCE:-main} (MediaMTX, radio, switcher)" \
         "Wants=${SYSTEMD_UNITS[*]}" \
         "" \
         "[Install]" \
         "WantedBy=multi-user.target"
 
-    write_unit radio-mediamtx.service \
+    write_unit "${SYSTEMD_UNITS[0]}" \
         "[Unit]" \
-        "Description=Radio livestream: MediaMTX" \
-        "PartOf=radio.target" \
+        "Description=Radio livestream ${INSTANCE:-main}: MediaMTX" \
+        "PartOf=$TARGET" \
         "Wants=network-online.target wg-quick@wg0.service" \
         "After=network-online.target wg-quick@wg0.service" \
         "StartLimitIntervalSec=0" \
         "" \
         "[Service]" \
         "${common[@]}" \
-        "WorkingDirectory=$DIR/mediamtx" \
-        "ExecStart=$DIR/mediamtx/mediamtx $DIR/mediamtx/mediamtx.yml" \
+        "WorkingDirectory=$I_MEDIAMTX_DIR" \
+        "ExecStart=$DIR/mediamtx/mediamtx $I_MEDIAMTX_CONFIG" \
         "StandardOutput=append:$LOGDIR/mediamtx.log"
 
-    write_unit radio-radio.service \
+    write_unit "${SYSTEMD_UNITS[1]}" \
         "[Unit]" \
-        "Description=Radio livestream: radio encoder" \
-        "PartOf=radio.target" \
-        "Wants=radio-mediamtx.service" \
-        "After=radio-mediamtx.service" \
+        "Description=Radio livestream ${INSTANCE:-main}: radio encoder" \
+        "PartOf=$TARGET" \
+        "Wants=${SYSTEMD_UNITS[0]}" \
+        "After=${SYSTEMD_UNITS[0]}" \
         "StartLimitIntervalSec=0" \
         "" \
         "[Service]" \
         "${common[@]}" \
-        "ExecStart=$python -u -m livestream.runner --config $DIR/config.json --rtmp-url rtmp://127.0.0.1:1935/radio" \
+        "ExecStart=$python -u -m livestream.runner --config $CONFIG --rtmp-url $I_RADIO_URL" \
         "StandardOutput=append:$LOGDIR/radio.log"
 
-    write_unit radio-switcher.service \
+    write_unit "${SYSTEMD_UNITS[2]}" \
         "[Unit]" \
-        "Description=Radio livestream: source switcher" \
-        "PartOf=radio.target" \
-        "Wants=radio-mediamtx.service" \
-        "After=radio-mediamtx.service radio-radio.service" \
+        "Description=Radio livestream ${INSTANCE:-main}: source switcher" \
+        "PartOf=$TARGET" \
+        "Wants=${SYSTEMD_UNITS[0]}" \
+        "After=${SYSTEMD_UNITS[0]} ${SYSTEMD_UNITS[1]}" \
         "StartLimitIntervalSec=0" \
         "" \
         "[Service]" \
         "${common[@]}" \
-        "ExecStartPre=$python -m livestream.switcher --config $DIR/config.json --prepare-offline-clip" \
-        "ExecStart=$python -u -m livestream.switcher --config $DIR/config.json" \
+        "ExecStartPre=$python -m livestream.switcher --config $CONFIG --prepare-offline-clip" \
+        "ExecStart=$python -u -m livestream.switcher --config $CONFIG" \
         "StandardOutput=append:$LOGDIR/switcher.log"
 
     sudo systemctl daemon-reload || return 1
-    sudo systemctl enable radio.target || return 1  # it pulls in the three services
-    sudo systemctl restart radio.target || return 1
+    sudo systemctl enable "$TARGET" || return 1  # it pulls in the three services
+    sudo systemctl restart "$TARGET" || return 1
     install_logrotate || echo "WARNING: the logs are not rotated (see above)."
     echo
     echo "Installed: the pipeline now runs under systemd and starts at boot."
-    echo "  sudo systemctl restart radio.target   # or stop / status"
-    echo "  $0 logs radio                         # logs stay in $LOGDIR/"
+    echo "  sudo systemctl restart $TARGET   # or stop / status"
+    echo "  $0 ${INSTANCE:+--instance $INSTANCE }logs radio   # logs stay in $LOGDIR/"
 }
 
 uninstall_systemd() {
-    sudo systemctl disable --now radio.target "${SYSTEMD_UNITS[@]}" 2>/dev/null || true
+    sudo systemctl disable --now "$TARGET" "${SYSTEMD_UNITS[@]}" 2>/dev/null || true
     local unit
-    for unit in radio.target "${SYSTEMD_UNITS[@]}"; do
+    for unit in "$TARGET" "${SYSTEMD_UNITS[@]}"; do
         sudo rm -f "$SYSTEMD_DIR/$unit"
     done
     sudo systemctl daemon-reload
@@ -321,16 +410,19 @@ stop_one() {
 case "${1:-start}" in
     start)
         if systemd_active; then
-            echo "The pipeline runs under systemd: use 'sudo systemctl restart radio.target'."
+            echo "The pipeline runs under systemd: use 'sudo systemctl restart $TARGET'."
             exit 1
         fi
+
+        load_instance || exit 1
+        echo "Instance ${INSTANCE:-main}: $CONFIG, MediaMTX on RTMP port $I_RTMP_PORT"
 
         echo "Enabling WireGuard..."
         sudo systemctl enable --now wg-quick@wg0 || exit 1
 
         echo "Preparing offline clip..."
         python3 -m livestream.switcher \
-            --config "$DIR/config.json" \
+            --config "$CONFIG" \
             --prepare-offline-clip || exit 1
 
         # Avoid accidentally launching a second copy.
@@ -349,7 +441,7 @@ case "${1:-start}" in
         done
 
         # Don't compete with an older runner from the RDP session.
-        if pgrep -u "$USER" -f \
+        if [[ -z "$INSTANCE" ]] && pgrep -u "$USER" -f \
             '^/usr/bin/python3 -u -m livestream.runner --config .*/config.json --profile restream$' \
             >/dev/null; then
             echo "An older radio runner using --profile restream is still running."
@@ -361,20 +453,20 @@ case "${1:-start}" in
         # From its own folder: mediamtx.yml names offline.mp4 (and its log file)
         # relative to the working directory.
         start_one mediamtx \
-            bash -c 'cd "$1" && exec ./mediamtx mediamtx.yml' _ "$DIR/mediamtx" || exit 1
+            bash -c 'cd "$1" && exec "$2" "$3"' _ "$I_MEDIAMTX_DIR" "$DIR/mediamtx/mediamtx" "$I_MEDIAMTX_CONFIG" || exit 1
 
         sleep 3
 
         start_one radio \
             /usr/bin/python3 -u -m livestream.runner \
-            --config "$DIR/config.json" \
-            --rtmp-url rtmp://127.0.0.1:1935/radio || exit 1
+            --config "$CONFIG" \
+            --rtmp-url "$I_RADIO_URL" || exit 1
 
         sleep 2
 
         start_one switcher \
             /usr/bin/python3 -u -m livestream.switcher \
-            --config "$DIR/config.json" || exit 1
+            --config "$CONFIG" || exit 1
 
         echo
         echo "All components launched in the background."
@@ -390,13 +482,20 @@ case "${1:-start}" in
         stop_one switcher
         stop_one radio
         stop_one mediamtx
-        echo "Headless pipeline stopped."
+        echo "Headless pipeline stopped (${INSTANCE:-main})."
         ;;
 
     restart)
-        "$0" stop
+        "$0" ${INSTANCE:+--instance "$INSTANCE"} stop
         sleep 2
-        "$0" start
+        "$0" ${INSTANCE:+--instance "$INSTANCE"} start
+        ;;
+
+    instances)
+        echo "main: config.json"
+        for name in $(list_instances); do
+            echo "$name: config.$name.json"
+        done
         ;;
 
     install-systemd)
@@ -416,8 +515,8 @@ case "${1:-start}" in
         ;;
 
     status)
-        if systemd_active || systemctl is-enabled --quiet radio.target 2>/dev/null; then
-            systemctl --no-pager status radio.target "${SYSTEMD_UNITS[@]}" | grep -E '^\S|Active:|Main PID:'
+        if systemd_active || systemctl is-enabled --quiet "$TARGET" 2>/dev/null; then
+            systemctl --no-pager status "$TARGET" "${SYSTEMD_UNITS[@]}" | grep -E '^\S|Active:|Main PID:'
             echo
         fi
         for name in mediamtx radio switcher; do
@@ -443,8 +542,10 @@ case "${1:-start}" in
         fi
 
         echo
-        echo "RTMP port:"
-        ss -lnt 2>/dev/null | grep ':1935' || true
+        port=1935
+        load_instance >/dev/null 2>&1 && port="$I_RTMP_PORT"
+        echo "RTMP port ($port):"
+        ss -lnt 2>/dev/null | grep ":$port " || true
 
         echo
         echo "Other matching processes:"
@@ -461,7 +562,7 @@ case "${1:-start}" in
         ;;
 
     *)
-        echo "Usage: $0 {start|stop|restart|status|logs|install-systemd|uninstall-systemd|install-logrotate|uninstall-logrotate}"
+        echo "Usage: $0 [--instance NAME | --all] {start|stop|restart|status|logs|instances|install-systemd|uninstall-systemd|install-logrotate|uninstall-logrotate}"
         exit 1
         ;;
 esac

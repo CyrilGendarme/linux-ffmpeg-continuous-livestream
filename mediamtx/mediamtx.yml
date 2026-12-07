@@ -37,6 +37,12 @@ authInternalUsers:
     path: live
   - action: read
     path: live
+  # Several destinations (output_url is a list): the switcher encodes once onto
+  # out, then one copy per destination reads it back.
+  - action: publish
+    path: out
+  - action: read
+    path: out
 - user: laptop_streamer
   pass: LAPTOP_SECRET_GRATUIT_CHAISE_TEU_WHAT
   ips: []
@@ -285,4 +291,5 @@ paths:
   live:
     alwaysAvailable: true
     alwaysAvailableFile: offline.mp4
+  out: null
   all_others: null

@@ -370,6 +370,29 @@ def build_live_reader_command(source_url: str, timeout: float) -> List[str]:
     ]
 
 
+def output_format_for(url: str) -> str:
+    """Container for a destination: MPEG-TS for udp/tcp/srt, FLV (RTMP) otherwise."""
+    return "mpegts" if url.split(":", 1)[0].lower() in {"udp", "tcp", "srt"} else "flv"
+
+
+def build_forward_command(source_url: str, target_url: str, timeout: float) -> List[str]:
+    """Copy the switcher's single encode (MediaMTX out path) to one destination, unchanged."""
+    network = ["-rw_timeout", str(int(timeout * 1_000_000))]
+    is_rtmp = target_url.split(":", 1)[0].lower() in {"rtmp", "rtmps", "rtmpt", "rtmpe"}
+    return [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning",
+        # Machine-readable progress on stdout, read by the stall watchdog.
+        "-progress", "pipe:1", "-stats_period", "1",
+        *network,
+        "-i", source_url,
+        "-map", "0:v:0", "-map", "0:a:0",
+        "-c", "copy",
+        *(network if is_rtmp else []),
+        "-f", output_format_for(target_url),
+        target_url,
+    ]
+
+
 def build_output_command(stream_url: str, output_format: str, settings) -> List[str]:
     """Long-running encoder from the switcher's live path (re-timed FLV on stdin) to the final destination.
 

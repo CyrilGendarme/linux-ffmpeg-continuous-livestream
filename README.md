@@ -88,6 +88,52 @@ If the radio process itself restarts (crash, out-of-memory kill, deploy, restart
 that was playing, 8 s before where it stopped, instead of starting a new random one (`cache_dir/resume.json`;
 not after 15 minutes off, nor more than 3 times at the same place).
 
+## Several destinations
+
+`output_url` takes a list: the stream is encoded once, then copied to each destination.
+
+```json
+"output_url": ["rtmp://live.restream.io/live/KEY", "rtmp://a.rtmp.youtube.com/live2/KEY2"]
+```
+
+With one destination nothing changes. With several, the switcher's output encoder publishes to the MediaMTX path
+`out` and one copy per destination sends it on (no extra encoding, a little extra upload per destination). Each copy
+restarts on its own: a destination that refuses the stream or drops is retried (1 s, 2 s, 4 s... up to 60 s apart,
+`WARNING output-forward-restart` in the switcher log) while the others keep streaming.
+
+## Several independent streams on one machine
+
+Each extra stream has its own config file, `config.NAME.json` (git-ignored: it holds stream keys), with at least:
+
+```json
+"instance": "second",
+"mediamtx_port_offset": 10,
+"rtmp_url": "rtmp://127.0.0.1:1945/radio",
+"output_url": "rtmp://live.restream.io/live/OTHER_KEY"
+```
+
+plus its own music (or bucket), backgrounds, menu text and so on. Then:
+
+```bash
+./radiofull-headless.sh --instance second start   # or stop | restart | status | logs radio | install-systemd
+./radiofull-headless.sh --all status              # the main stream and every config.*.json
+./radiofull-headless.sh instances                 # list them
+```
+
+A named instance shares nothing with the others at run time:
+
+- its own MediaMTX, configured from `mediamtx/mediamtx.yml` with the ports shifted by `mediamtx_port_offset`
+  (RTMP 1935, RTSP 8554, API 9997) and HLS, WebRTC, SRT and MoQ turned off (`mediamtx/instances/NAME/`). Give each
+  instance its own offset (10, 20, 30...). OBS streams to `rtmp://SERVER:(1935 + offset)/laptop` for that instance;
+- its own cache folder, `~/.cache/music-livestream/instances/NAME` unless `cache_dir` is set: resume point, loudness
+  cache and bucket downloads. The bucket cost guard counts per cache folder, so two instances on one bucket can
+  together use up to twice the configured share of the free tier;
+- its own logs (`logs/NAME/`), PID files (`.radiofull/NAME/`) and systemd units (`radio-NAME.target`).
+
+The main stream (`config.json`, no `instance`) runs exactly as before. Each stream encodes its own video: check that
+the machine has the CPU for all of them (`./radiofull-headless.sh --all status`, and the `cpu` figures in the
+`WARNING` lines). `radiofull-windows.sh` and `python3 -m livestream.service` only know the main stream.
+
 ## Lighter on CPU
 
 - `overlay_fps` (e.g. 15): the text overlays are piped at this rate (~4 MB per frame) and FFmpeg repeats each frame

@@ -12,3 +12,7 @@ db.sqlite3
 mediamtx/offline.mp4*
 mediamtx/*.partial.mp4
 .radiofull/
+# Named instances (radiofull-headless.sh --instance NAME): their config holds stream keys
+config.*.json
+!config.example.json
+mediamtx/instances/
