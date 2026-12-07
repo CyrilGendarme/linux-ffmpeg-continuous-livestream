@@ -16,3 +16,5 @@ mediamtx/*.partial.mp4
 config.*.json
 !config.example.json
 mediamtx/instances/
+config*.json.bak
+config*.json.tmp

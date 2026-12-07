@@ -101,7 +101,8 @@ not after 15 minutes off, nor more than 3 times at the same place).
 
 ## Send one stream to several platforms
 
-In `config.json`, put all the stream URLs in `output_url`, as a list:
+Easiest: `./streams.sh add main youtube` (see [the terminal manager](#manage-streams-and-destinations-from-the-terminal)).
+By hand: in `config.json`, put all the stream URLs in `output_url`, as a list:
 
 ```json
 "output_url": [
@@ -123,17 +124,13 @@ If one platform fails, only that one is retried; the others keep streaming. In t
 Each stream is fully independent (its own music, videos, stream key, logs). The first stream is `config.json`, as
 usual. For each extra stream:
 
-1. Pick a short name, e.g. `second`.
-2. Copy your config: `cp config.json config.second.json`
-3. In `config.second.json`, change the stream key and the music/videos, and add these two lines:
+1. Create it: `./streams.sh new second` (any short lowercase name)
+2. Add where it goes: `./streams.sh add second youtube` (or another platform, see below)
+3. Start it: `./streams.sh start second`
 
-   ```json
-   "instance": "second",
-   "mediamtx_port_offset": 10,
-   ```
-
-   Use a different number for each extra stream: 10, 20, 30...
-4. Start it: `./radiofull-headless.sh --instance second start`
+`new` copies the main stream's settings, so it plays the same music and videos until you change them in
+`config.second.json`. By hand instead: copy `config.json` to `config.second.json` and add `"instance": "second"`
+and `"mediamtx_port_offset": 10` (a different number for each extra stream: 10, 20, 30...).
 
 Everyday commands:
 
@@ -156,6 +153,33 @@ Good to know:
 > systemd units (`radio-NAME.target`). Two streams on the same bucket each count their own requests, so together
 > they can use up to twice the configured share of the free tier. `radiofull-windows.sh` and
 > `python3 -m livestream.service` only run the main stream.
+
+## Manage streams and destinations from the terminal
+
+`./streams.sh` sets up the streams and where they are sent (platform + stream key). Everything else (music,
+videos, overlay) stays in the web editor.
+
+Run it without anything for a simple menu:
+
+```bash
+./streams.sh
+```
+
+Or use one command at a time:
+
+```bash
+./streams.sh list                      # all streams: port, running or not, destinations
+./streams.sh new second                # new stream, copied from the main one (without its stream keys)
+./streams.sh add second youtube        # asks for the YouTube stream key (typed hidden)
+./streams.sh add second rtmp://host/app/KEY   # any other platform: the full URL
+./streams.sh dest second               # its destinations (keys hidden)
+./streams.sh remove second 1           # remove destination number 1
+./streams.sh start second              # also: stop, restart, status
+./streams.sh delete second             # stop it and remove its config
+```
+
+Platforms known by name: `restream`, `youtube`, `twitch`, `facebook`. The stream called `main` is `config.json`.
+After changing the destinations of a running stream, restart it. Each save keeps the previous file as `.bak`.
 
 ## Lighter on CPU
 
