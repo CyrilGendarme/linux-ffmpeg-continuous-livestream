@@ -83,7 +83,7 @@ load_instance() {
     fi
     local values
     values="$(python3 -m livestream.instance --config "$CONFIG" shell)" || return 1
-    local INSTANCE_LABEL="" MEDIAMTX_DIR="" MEDIAMTX_CONFIG="" RTMP_PORT="" RADIO_URL="" CACHE_DIR=""
+    local INSTANCE_LABEL="" MODE="" MEDIAMTX_DIR="" MEDIAMTX_CONFIG="" RTMP_PORT="" RADIO_URL="" CACHE_DIR=""
     eval "$(sed 's/^INSTANCE=/INSTANCE_LABEL=/' <<< "$values")"
     if [[ "$INSTANCE_LABEL" != "${INSTANCE:-main}" ]]; then
         echo "$CONFIG sets instance '${INSTANCE_LABEL}', expected '${INSTANCE:-main}'"
@@ -91,6 +91,7 @@ load_instance() {
         [[ -n "$INSTANCE" ]] && echo "  (set \"instance\": \"$INSTANCE\" and a free \"mediamtx_port_offset\" in it)"
         return 1
     fi
+    I_MODE="$MODE"  # radio | playlist
     I_MEDIAMTX_DIR="$MEDIAMTX_DIR"
     I_MEDIAMTX_CONFIG="$MEDIAMTX_CONFIG"
     I_RTMP_PORT="$RTMP_PORT"
@@ -242,10 +243,23 @@ install_systemd() {
         "StandardError=inherit"
     )
 
+    # A playlist runs its player in the "radio" unit, and has no switcher.
+    local wanted=("${SYSTEMD_UNITS[@]}") radio_exec prepare_exec parts="radio, switcher"
+    if [[ "$I_MODE" == "playlist" ]]; then
+        wanted=("${SYSTEMD_UNITS[0]}" "${SYSTEMD_UNITS[1]}")
+        parts="playlist"
+        radio_exec="$python -u -m livestream.playlist --config $CONFIG"
+        # MediaMTX needs the playlist's black offline clip before it starts (from the repo folder).
+        prepare_exec="ExecStartPre=/bin/sh -c 'cd \"$DIR\" && exec $python -m livestream.playlist --config \"$CONFIG\" --prepare-offline-clip'"
+    else
+        radio_exec="$python -u -m livestream.runner --config $CONFIG --rtmp-url $I_RADIO_URL"
+        prepare_exec="# the switcher unit prepares the offline clip"
+    fi
+
     write_unit "$TARGET" \
         "[Unit]" \
-        "Description=Radio livestream pipeline ${INSTANCE:-main} (MediaMTX, radio, switcher)" \
-        "Wants=${SYSTEMD_UNITS[*]}" \
+        "Description=Radio livestream pipeline ${INSTANCE:-main} (MediaMTX, $parts)" \
+        "Wants=${wanted[*]}" \
         "" \
         "[Install]" \
         "WantedBy=multi-user.target"
@@ -261,12 +275,13 @@ install_systemd() {
         "[Service]" \
         "${common[@]}" \
         "WorkingDirectory=$I_MEDIAMTX_DIR" \
+        "$prepare_exec" \
         "ExecStart=$DIR/mediamtx/mediamtx $I_MEDIAMTX_CONFIG" \
         "StandardOutput=append:$LOGDIR/mediamtx.log"
 
     write_unit "${SYSTEMD_UNITS[1]}" \
         "[Unit]" \
-        "Description=Radio livestream ${INSTANCE:-main}: radio encoder" \
+        "Description=Radio livestream ${INSTANCE:-main}: $I_MODE" \
         "PartOf=$TARGET" \
         "Wants=${SYSTEMD_UNITS[0]}" \
         "After=${SYSTEMD_UNITS[0]}" \
@@ -274,9 +289,13 @@ install_systemd() {
         "" \
         "[Service]" \
         "${common[@]}" \
-        "ExecStart=$python -u -m livestream.runner --config $CONFIG --rtmp-url $I_RADIO_URL" \
+        "ExecStart=$radio_exec" \
         "StandardOutput=append:$LOGDIR/radio.log"
 
+    if [[ "$I_MODE" == "playlist" ]]; then
+        sudo systemctl disable --now "${SYSTEMD_UNITS[2]}" 2>/dev/null || true
+        sudo rm -f "$SYSTEMD_DIR/${SYSTEMD_UNITS[2]}"
+    else
     write_unit "${SYSTEMD_UNITS[2]}" \
         "[Unit]" \
         "Description=Radio livestream ${INSTANCE:-main}: source switcher" \
@@ -290,6 +309,7 @@ install_systemd() {
         "ExecStartPre=$python -m livestream.switcher --config $CONFIG --prepare-offline-clip" \
         "ExecStart=$python -u -m livestream.switcher --config $CONFIG" \
         "StandardOutput=append:$LOGDIR/switcher.log"
+    fi
 
     sudo systemctl daemon-reload || return 1
     sudo systemctl enable "$TARGET" || return 1  # it pulls in the three services
@@ -415,15 +435,17 @@ case "${1:-start}" in
         fi
 
         load_instance || exit 1
-        echo "Instance ${INSTANCE:-main}: $CONFIG, MediaMTX on RTMP port $I_RTMP_PORT"
+        echo "Instance ${INSTANCE:-main} ($I_MODE): $CONFIG, MediaMTX on RTMP port $I_RTMP_PORT"
 
         echo "Enabling WireGuard..."
         sudo systemctl enable --now wg-quick@wg0 || exit 1
 
         echo "Preparing offline clip..."
-        python3 -m livestream.switcher \
-            --config "$CONFIG" \
-            --prepare-offline-clip || exit 1
+        if [[ "$I_MODE" == "playlist" ]]; then
+            python3 -m livestream.playlist --config "$CONFIG" --prepare-offline-clip || exit 1
+        else
+            python3 -m livestream.switcher --config "$CONFIG" --prepare-offline-clip || exit 1
+        fi
 
         # Avoid accidentally launching a second copy.
         for name in mediamtx radio switcher; do
@@ -457,16 +479,23 @@ case "${1:-start}" in
 
         sleep 3
 
-        start_one radio \
-            /usr/bin/python3 -u -m livestream.runner \
-            --config "$CONFIG" \
-            --rtmp-url "$I_RADIO_URL" || exit 1
+        if [[ "$I_MODE" == "playlist" ]]; then
+            # Videos played one after the other, straight to the destinations: no switcher.
+            start_one radio \
+                /usr/bin/python3 -u -m livestream.playlist \
+                --config "$CONFIG" || exit 1
+        else
+            start_one radio \
+                /usr/bin/python3 -u -m livestream.runner \
+                --config "$CONFIG" \
+                --rtmp-url "$I_RADIO_URL" || exit 1
 
-        sleep 2
+            sleep 2
 
-        start_one switcher \
-            /usr/bin/python3 -u -m livestream.switcher \
-            --config "$CONFIG" || exit 1
+            start_one switcher \
+                /usr/bin/python3 -u -m livestream.switcher \
+                --config "$CONFIG" || exit 1
+        fi
 
         echo
         echo "All components launched in the background."

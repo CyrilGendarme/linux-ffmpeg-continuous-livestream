@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional
 
-from .constants import BUCKET_TRACKS_DIR, SUPPORTED_AUDIO_EXTENSIONS
+from .constants import BUCKET_TRACKS_DIR, SUPPORTED_AUDIO_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS
 from .health import warning
 
 # Free tier, per calendar month (UTC). Caps leave a 10% margin for anything
@@ -139,20 +139,24 @@ def s3_region(endpoint: Optional[str], region: Optional[str]) -> str:
 
 
 class R2Library:
-    """Lists and downloads audio files of one bucket (optionally under a prefix).
+    """Lists and downloads the audio files (or video files, `extensions`) of one bucket, optionally under a prefix.
 
     Cloudflare R2 by default (endpoint from the account ID), or any S3 service given its `endpoint`.
     """
 
+    extensions = SUPPORTED_AUDIO_EXTENSIONS  # file types listed; a playlist stream lists videos
+
     def __init__(self, account_id: Optional[str], bucket: str, prefix: str, access_key_id: str,
                  secret_access_key: str, cache_dir: Path, budget: OperationBudget,
-                 endpoint: Optional[str] = None, region: Optional[str] = None) -> None:
+                 endpoint: Optional[str] = None, region: Optional[str] = None,
+                 extensions=SUPPORTED_AUDIO_EXTENSIONS) -> None:
         try:
             import boto3
             from botocore.config import Config
         except ImportError as exc:
             raise RuntimeError("Bucket storage needs boto3: pip install -r requirements.txt") from exc
         self.bucket = bucket
+        self.extensions = set(extensions)
         self.prefix = normalize_prefix(prefix)
         self.is_r2 = is_r2_endpoint(endpoint)
         self.budget = budget
@@ -186,7 +190,7 @@ class R2Library:
             for item in page.get("Contents", []):
                 key = item["Key"]
                 self.stored_bytes += int(item["Size"])
-                if key.startswith(self.prefix) and Path(key).suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS and item["Size"] > 0:
+                if key.startswith(self.prefix) and Path(key).suffix.lower() in self.extensions and item["Size"] > 0:
                     tracks.append(RemoteTrack(key, int(item["Size"]), item["LastModified"].timestamp()))
             if not page.get("IsTruncated"):
                 break
@@ -284,7 +288,7 @@ class R2Preloader:
             self._listing = self.library.saved_listing()
             self.log(f"Bucket: listing failed ({exc}); using the saved listing of {len(self._listing)} track(s)")
         if not self._listing:
-            raise FileNotFoundError(f"No audio tracks found in bucket {self.library.bucket}/{self.library.prefix}")
+            raise FileNotFoundError(f"No playable files found in bucket {self.library.bucket}/{self.library.prefix}")
         self._check_storage(self._listing)
 
     def _check_storage(self, tracks: List[RemoteTrack]) -> None:
@@ -463,8 +467,10 @@ def library_from_args(argv) -> R2Library:
         int(FREE_CLASS_A * CAP_RATIO),
         int(FREE_CLASS_B * CAP_RATIO),
     )
+    videos = getattr(argv, "mode", "radio") == "playlist"
     return R2Library(argv.r2_account_id, argv.r2_bucket, argv.r2_prefix or "", argv.r2_access_key_id,
-                     argv.r2_secret_access_key, cache_dir, budget, endpoint, getattr(argv, "r2_region", None))
+                     argv.r2_secret_access_key, cache_dir, budget, endpoint, getattr(argv, "r2_region", None),
+                     SUPPORTED_VIDEO_EXTENSIONS if videos else SUPPORTED_AUDIO_EXTENSIONS)
 
 
 def preloader_from_args(argv, log: Callable[[str], None]) -> R2Preloader:

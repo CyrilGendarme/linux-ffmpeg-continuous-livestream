@@ -51,8 +51,17 @@ class Option:
     multiline: bool = False  # free text over several lines
 
 
+MODES = ("radio", "playlist")
+
 OPTIONS: List[Option] = [
     # -- Stream ---------------------------------------------------------------
+    Option("mode", str, "radio", "Stream", "Stream type",
+           "radio: music tracks over looping background videos, with the overlay. playlist: video files played "
+           "one after the other, as they are (no overlay), from video_dir or the bucket.",
+           choices=MODES, profile_override=False),
+    Option("video_dir", str, None, "Stream", "Video folder",
+           "playlist mode: folder scanned (recursively) for video files, played shuffled, each once per pass. "
+           "Not used when a bucket is set.", path="dir", profile_override=False),
     Option("music_dir", str, None, "Stream", "Music folder",
            "Folder scanned (recursively) for audio tracks. Not used when an R2 bucket is set.",
            path="dir", profile_override=False),
@@ -137,7 +146,7 @@ OPTIONS: List[Option] = [
            "instead of the music folder. The bucket is listed at startup and each next track is fully "
            "downloaded while the current one plays.",
            nullable=True, profile_override=False),
-    Option("r2_prefix", str, None, "Bucket storage", "Folder (prefix)", "Only use objects under this folder, e.g. music/.",
+    Option("r2_prefix", str, None, "Bucket storage", "Folder (prefix)", "Only use objects under this folder, e.g. music/ (or videos/ for a playlist).",
            nullable=True, profile_override=False),
     Option("r2_account_id", str, None, "Bucket storage", "Cloudflare account ID",
            "For R2: from the R2 page of the Cloudflare dashboard (endpoint "
@@ -316,7 +325,14 @@ def validate_config(data: Any, check_paths: bool = True, base_dir: Optional[Path
         elif value is not None:
             clean[option.name] = value
 
-    if "music_dir" not in errors and not clean.get("music_dir") and not clean.get("r2_bucket"):
+    playlist = clean.get("mode") == "playlist"
+    if playlist:
+        if "video_dir" not in errors and not clean.get("video_dir") and not clean.get("r2_bucket"):
+            errors["video_dir"] = "is required in playlist mode (unless a bucket is set)"
+        if not clean.get("output_url") and "output_url" not in errors:
+            errors["output_url"] = "is required in playlist mode (where the videos are sent)"
+        errors.pop("rtmp_url", None)  # the radio's local hop: not used by a playlist
+    elif "music_dir" not in errors and not clean.get("music_dir") and not clean.get("r2_bucket"):
         errors["music_dir"] = "is required (unless a bucket is set)"
     if clean.get("r2_bucket") and not clean.get("r2_endpoint") and not clean.get("r2_account_id"):
         errors["r2_account_id"] = "is required for Cloudflare R2 (or set an S3 endpoint)"
@@ -324,7 +340,7 @@ def validate_config(data: Any, check_paths: bool = True, base_dir: Optional[Path
     if clean.get("mediamtx_port_offset") and not clean.get("instance"):
         errors["mediamtx_port_offset"] = "only applies to a named instance (set instance)"
 
-    if not errors.get("background_videos") and not errors.get("background_video") and not (
+    if not playlist and not errors.get("background_videos") and not errors.get("background_video") and not (
         clean.get("background_videos") or clean.get("background_video")
     ):
         errors["background_videos"] = "is required (or background_video for a single video)"
@@ -463,15 +479,23 @@ def parse_args(argv=None) -> argparse.Namespace:
         if option.name not in args.cli_options:
             setattr(args, option.name, option_value(option, config))
 
+    playlist = args.mode == "playlist"
     missing = [
         "--" + option.name.replace("_", "-")
         for option in OPTIONS
         if option.required and getattr(args, option.name) in (None, "")
+        and not (playlist and option.name == "rtmp_url")
     ]
-    if not args.music_dir and not args.r2_bucket:
-        missing.insert(0, "--music-dir (or --r2-bucket)")
-    if not background_sources(args):
-        missing.append("--background-videos (or --background-video)")
+    if playlist:
+        if not args.video_dir and not args.r2_bucket:
+            missing.insert(0, "--video-dir (or --r2-bucket)")
+        if not output_targets(args):
+            missing.append("--output-url")
+    else:
+        if not args.music_dir and not args.r2_bucket:
+            missing.insert(0, "--music-dir (or --r2-bucket)")
+        if not background_sources(args):
+            missing.append("--background-videos (or --background-video)")
     if missing:
         parser.error("Missing required values. Provide them via CLI or config JSON: " + ", ".join(missing))
     if args.instance is not None and not _INSTANCE_NAME.match(args.instance):

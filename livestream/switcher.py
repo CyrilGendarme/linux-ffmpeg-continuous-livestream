@@ -323,8 +323,9 @@ class CopyWatchdog:
 class Forwarder:
     """One destination of several: copies /out to it, restarting on its own (with back-off) when it fails."""
 
-    def __init__(self, number: int, url: str, args, instance: Instance) -> None:
+    def __init__(self, number: int, url: str, args, instance: Instance, log=None) -> None:
         self.name = f"destination {number} ({describe_target(url)})"
+        self.log = log or announce
         self.url = url
         self.args = args
         self.source_url = instance.rtmp_url(OUT_PATH)
@@ -348,18 +349,18 @@ class Forwarder:
             self.process = None
             if not source_ready:
                 # The single encode stopped (output encoder restart): not this destination's fault.
-                announce(f"{self.name}: {reason}; resumes with the output encoder")
+                self.log(f"{self.name}: {reason}; resumes with the output encoder")
                 self.retry_at = now
             else:
                 if now - self.started_at >= FORWARD_STABLE_SECONDS:
                     self.failures = 0
                 self.failures += 1
                 delay = min(FORWARD_MAX_BACKOFF_SECONDS, max(1.0, float(self.args.restart_delay)) * 2 ** (self.failures - 1))
-                announce(warning("output-forward-restart", f"{self.name}: {reason}; retrying in {delay:.0f}s "
+                self.log(warning("output-forward-restart", f"{self.name}: {reason}; retrying in {delay:.0f}s "
                                  "(the other destinations are not affected)"))
                 self.retry_at = now + delay
         if source_ready and now >= self.retry_at:
-            announce(f"Sending to {self.name}")
+            self.log(f"Sending to {self.name}")
             self.process = subprocess.Popen(
                 build_forward_command(self.source_url, self.url, self.args.network_timeout),
                 stdin=subprocess.DEVNULL,

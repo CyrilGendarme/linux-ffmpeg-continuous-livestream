@@ -7,6 +7,8 @@ is sent, and starts or stops them.
     ./streams.sh                      # interactive menu
     ./streams.sh list
     ./streams.sh new second           # copy of config.json as a new stream, next free port offset
+    ./streams.sh new films --playlist /srv/videos      # videos played one after the other, no overlay
+    ./streams.sh new films --playlist bucket:videos/   # same, from the bucket folder videos/
     ./streams.sh dest second          # list its destinations
     ./streams.sh add second youtube   # asks for the stream key (hidden)
     ./streams.sh add second rtmp://host/app/KEY
@@ -168,17 +170,18 @@ def cmd_list() -> None:
     if not names:
         print("No stream yet: copy config.example.json to config.json (or: new main).")
         return
-    print(f"{'STREAM':<12} {'FILE':<22} {'RTMP PORT':<10} {'STATE':<9} DESTINATIONS")
+    print(f"{'STREAM':<12} {'TYPE':<9} {'FILE':<22} {'RTMP PORT':<10} {'STATE':<9} DESTINATIONS")
     for name in names:
         try:
             data = load(name)
         except UserError as exc:
-            print(f"{name:<12} {config_path(name).name:<22} {'?':<10} {'?':<9} {exc}")
+            print(f"{name:<12} {'?':<9} {config_path(name).name:<22} {'?':<10} {'?':<9} {exc}")
             continue
         targets = destinations(data)
         summary = ", ".join(platform_of(url) for url in targets) or "none"
         state = "running" if is_running(name) else "stopped"
-        print(f"{name:<12} {config_path(name).name:<22} {RTMP_PORT + offset_of(data):<10} {state:<9} "
+        print(f"{name:<12} {data.get('mode') or 'radio':<9} {config_path(name).name:<22} "
+              f"{RTMP_PORT + offset_of(data):<10} {state:<9} "
               f"{len(targets)}: {summary}")
 
 
@@ -231,7 +234,14 @@ def next_offset() -> int:
     return offset
 
 
-def cmd_new(name: str, source: str = MAIN, offset: Optional[int] = None) -> None:
+# Settings only the radio uses: not copied into a playlist stream.
+RADIO_ONLY = ("music_dir", "background_videos", "background_video", "rtmp_url", "menu_text", "countdown_enabled",
+              "countdown_hour", "countdown_minute", "track_fade_out_seconds", "track_fade_seconds",
+              "loudness_normalize", "loudness_target", "loudness_max_gain", "overlay_fps", "background_size",
+              "background_bitrate", "profiles", "output_format")
+
+
+def cmd_new(name: str, source: str = MAIN, offset: Optional[int] = None, playlist: Optional[str] = None) -> None:
     if name == MAIN:
         if config_path(MAIN).exists():
             raise UserError("config.json already exists")
@@ -250,10 +260,32 @@ def cmd_new(name: str, source: str = MAIN, offset: Optional[int] = None) -> None
     data["instance"] = name
     data["mediamtx_port_offset"] = next_offset() if offset is None else offset
     data["output_url"] = []  # never the source's stream keys
+    if playlist:
+        for key in RADIO_ONLY:
+            data.pop(key, None)
+        data.pop("video_dir", None)
+        data["mode"] = "playlist"
+        if playlist.startswith("bucket:"):
+            if not data.get("r2_bucket"):
+                raise UserError(f"{source} has no bucket settings to copy: use a folder, or copy from a stream "
+                                "that uses the bucket (--from NAME)")
+            data["r2_prefix"] = playlist[len("bucket:"):]
+        else:
+            folder = Path(playlist).expanduser()
+            if not folder.is_dir():
+                raise UserError(f"Folder not found: {folder}")
+            for key in ("r2_bucket", "r2_prefix"):
+                data.pop(key, None)
+            data["video_dir"] = str(folder.resolve())
     save(name, data)
-    print(f"Created stream {name} ({config_path(name).name}) as a copy of {source}: "
+    kind = "playlist stream" if playlist else "stream"
+    print(f"Created {kind} {name} ({config_path(name).name}) from {source}'s settings: "
           f"RTMP port {RTMP_PORT + data['mediamtx_port_offset']}, no destination yet.")
-    print("It plays the same music and videos as the stream it was copied from until you change them.")
+    if playlist:
+        where = data.get("video_dir") or f"bucket folder {data.get('r2_prefix') or '/'}"
+        print(f"It plays the videos of {where}, shuffled, one after the other.")
+    else:
+        print("It plays the same music and videos as the stream it was copied from until you change them.")
 
 
 def cmd_delete(name: str, assume_yes: bool = False) -> None:
@@ -302,7 +334,13 @@ def menu() -> None:
                 name = input("Name of the new stream (lowercase, e.g. second): ").strip()
                 if names:
                     source = input(f"Copy settings from [{names[0]}]: ").strip() or names[0]
-                    cmd_new(name, source)
+                    kind = input("Type: 1) radio (music + overlay)  2) playlist (videos one after the other) [1]: ")
+                    playlist = None
+                    if kind.strip() == "2":
+                        playlist = input("Video folder, or bucket:PREFIX for a bucket folder: ").strip()
+                        if not playlist:
+                            raise UserError("A playlist needs a folder or bucket:PREFIX")
+                    cmd_new(name, source, playlist=playlist)
                 else:
                     cmd_new(MAIN)
                 continue
@@ -367,6 +405,9 @@ def main(argv=None) -> int:
     p.add_argument("name")
     p.add_argument("--from", dest="source", default=MAIN, help="Stream to copy (default: main)")
     p.add_argument("--offset", type=int, help="MediaMTX port offset (default: the next free multiple of 10)")
+    p.add_argument("--playlist", metavar="FOLDER|bucket:PREFIX",
+                   help="A playlist stream: the videos of FOLDER (or of the bucket folder PREFIX) played one after "
+                        "the other, without overlay")
     p = sub.add_parser("delete", help="Stop a stream and remove its config")
     p.add_argument("name")
     p.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
@@ -389,7 +430,7 @@ def main(argv=None) -> int:
         elif args.command == "remove":
             cmd_remove(args.name, args.number)
         elif args.command == "new":
-            cmd_new(args.name, args.source, args.offset)
+            cmd_new(args.name, args.source, args.offset, args.playlist)
         elif args.command == "delete":
             cmd_delete(args.name, args.yes)
         elif args.command == "check":

@@ -154,6 +154,30 @@ Good to know:
 > they can use up to twice the configured share of the free tier. `radiofull-windows.sh` and
 > `python3 -m livestream.service` only run the main stream.
 
+## A stream of videos, one after the other (no overlay)
+
+A stream can also play video files as they are, with their own sound: no overlay, no background, no music. Handy
+for a second channel next to the radio.
+
+1. Create it from a folder of videos (subfolders included):
+
+   ```bash
+   ./streams.sh new films --playlist /home/radio/videos
+   ```
+
+   or from a folder of the bucket: `./streams.sh new films --playlist bucket:videos/` (the bucket settings are
+   copied from the main stream).
+2. Add where it goes: `./streams.sh add films youtube`
+3. Start it: `./streams.sh start films`
+
+The videos are shuffled and each one plays once per round. After a restart it carries on with the video that was
+playing. Any size, frame rate or format FFmpeg can read works; everything goes out at the stream's `video_size` and
+`video_fps` (black bars where the shape differs). A file that cannot be played is skipped (`WARNING playlist-skip`).
+
+> CPU: the video is encoded once (no overlay, no second encode), so a playlist costs roughly half of the radio or
+> less. The file being read is decoded and resized too: smaller files, or a smaller `video_size`, cost less.
+> In the config this is `"mode": "playlist"` with `"video_dir"` (or the bucket settings and `r2_prefix`).
+
 ## Manage streams and destinations from the terminal
 
 `./streams.sh` sets up the streams and where they are sent (platform + stream key). Everything else (music,

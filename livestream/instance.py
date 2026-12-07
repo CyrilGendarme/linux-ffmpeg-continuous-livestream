@@ -169,6 +169,7 @@ def main(argv=None) -> int:
               "stream's ports", file=sys.stderr)
     values = {
         "INSTANCE": instance.label,
+        "MODE": args.mode,
         "MEDIAMTX_DIR": str(instance.mediamtx_dir),
         "MEDIAMTX_CONFIG": str(instance.write_mediamtx_config()),
         "RTMP_PORT": str(instance.rtmp_port),
