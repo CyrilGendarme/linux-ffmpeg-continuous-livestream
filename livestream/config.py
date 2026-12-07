@@ -117,7 +117,8 @@ OPTIONS: List[Option] = [
     # -- Instance -------------------------------------------------------------
     Option("instance", str, None, "Instance", "Instance name",
            "Empty for the main stream. A name (lowercase letters, digits, - and _) makes this config an independent "
-           "stream on the same machine: its own MediaMTX (ports shifted by the offset below), cache folder, logs and "
+           "stream on the same machine: its own MediaMTX (ports shifted by the offset below), cache folder "
+           "(instances/NAME inside cache_dir), logs and "
            "processes. Start it with: ./radiofull-headless.sh --instance NAME start (reads config.NAME.json).",
            nullable=True, profile_override=False),
     Option("mediamtx_port_offset", int, 0, "Instance", "MediaMTX port offset",
@@ -477,8 +478,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error(f"--instance {args.instance!r}: use lowercase letters, digits, - and _")
 
     # A named instance never shares its cache with another stream (resume point,
-    # bucket track eviction): unless a cache folder is chosen, it gets its own.
-    if args.instance and "cache_dir" not in args.cli_options and not config.get("cache_dir"):
-        args.cache_dir = str(Path(args.cache_dir) / "instances" / args.instance)
+    # bucket track eviction), even when its config was copied from the main one.
+    if args.instance:
+        args.cache_dir = str(Path(args.cache_dir).expanduser() / "instances" / args.instance)
 
     return args

@@ -7,7 +7,7 @@ it is, on the standard ports. A named instance gets:
     needs shifted by `mediamtx_port_offset` and the servers the pipeline does
     not use (HLS, WebRTC, SRT, MoQ, RTSP over UDP) turned off, in
     mediamtx/instances/NAME/ along with its offline clip and log;
-  * its own cache folder (see config.parse_args), hence its own resume point,
+  * its own cache folder, instances/NAME inside cache_dir (see config.parse_args), hence its own resume point,
     loudness cache and bucket download cache.
 
 The launcher (radiofull-headless.sh) gives each instance its own logs, PID

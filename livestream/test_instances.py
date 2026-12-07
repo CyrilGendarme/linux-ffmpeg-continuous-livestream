@@ -92,9 +92,9 @@ class InstanceTest(unittest.TestCase):
             path.write_text(json.dumps({**BASE, "instance": "second", "mediamtx_port_offset": 10}), encoding="utf-8")
             args = parse_args(["--config", str(path)])
             self.assertEqual(Path(args.cache_dir), DEFAULT_CACHE_DIR / "instances" / "second")
-            # Unless one is chosen.
+            # Even with the main stream's cache folder (a config copied from config.json).
             path.write_text(json.dumps({**BASE, "instance": "second", "cache_dir": tmp}), encoding="utf-8")
-            self.assertEqual(parse_args(["--config", str(path)]).cache_dir, tmp)
+            self.assertEqual(Path(parse_args(["--config", str(path)]).cache_dir), Path(tmp) / "instances" / "second")
         main = parse_args([f"--music-dir=.", "--rtmp-url=rtmp://x/y", f"--background-video={__file__}"])
         self.assertEqual(Path(main.cache_dir), DEFAULT_CACHE_DIR)
 

@@ -2,6 +2,17 @@
 
 Streams the tracks of a music folder (all subfolders are scanned) over looping background videos, with cover art and track titles.
 
+## Quick start
+
+1. Install: `pip install -r requirements.txt` (plus `ffmpeg`, and MediaMTX at `mediamtx/mediamtx`).
+2. Copy `config.example.json` to `config.json`, then fill in your music folder, background videos and stream key
+   (see [Configure](#configure)).
+3. Start: `./radiofull-headless.sh start`
+4. Check: `./radiofull-headless.sh status` and `./radiofull-headless.sh logs radio`
+5. Stop: `./radiofull-headless.sh stop`
+
+Always start and stop it as the same user (not once as `rdpuser` and once with `sudo`).
+
 ## Requirements
 
 - Linux, `python3`, `ffmpeg` + `ffprobe`
@@ -88,51 +99,63 @@ If the radio process itself restarts (crash, out-of-memory kill, deploy, restart
 that was playing, 8 s before where it stopped, instead of starting a new random one (`cache_dir/resume.json`;
 not after 15 minutes off, nor more than 3 times at the same place).
 
-## Several destinations
+## Send one stream to several platforms
 
-`output_url` takes a list: the stream is encoded once, then copied to each destination.
-
-```json
-"output_url": ["rtmp://live.restream.io/live/KEY", "rtmp://a.rtmp.youtube.com/live2/KEY2"]
-```
-
-With one destination nothing changes. With several, the switcher's output encoder publishes to the MediaMTX path
-`out` and one copy per destination sends it on (no extra encoding, a little extra upload per destination). Each copy
-restarts on its own: a destination that refuses the stream or drops is retried (1 s, 2 s, 4 s... up to 60 s apart,
-`WARNING output-forward-restart` in the switcher log) while the others keep streaming.
-
-## Several independent streams on one machine
-
-Each extra stream has its own config file, `config.NAME.json` (git-ignored: it holds stream keys), with at least:
+In `config.json`, put all the stream URLs in `output_url`, as a list:
 
 ```json
-"instance": "second",
-"mediamtx_port_offset": 10,
-"rtmp_url": "rtmp://127.0.0.1:1945/radio",
-"output_url": "rtmp://live.restream.io/live/OTHER_KEY"
+"output_url": [
+  "rtmp://live.restream.io/live/KEY_1",
+  "rtmp://a.rtmp.youtube.com/live2/KEY_2"
+]
 ```
 
-plus its own music (or bucket), backgrounds, menu text and so on. Then:
+Then restart: `./radiofull-headless.sh restart`. That's all.
+
+If one platform fails, only that one is retried; the others keep streaming. In the logs it shows as
+`WARNING output-forward-restart`.
+
+> How it works: the video is encoded once, then copied to each URL (no extra CPU, a bit more upload).
+> With a single URL nothing changes.
+
+## Run several streams at the same time
+
+Each stream is fully independent (its own music, videos, stream key, logs). The first stream is `config.json`, as
+usual. For each extra stream:
+
+1. Pick a short name, e.g. `second`.
+2. Copy your config: `cp config.json config.second.json`
+3. In `config.second.json`, change the stream key and the music/videos, and add these two lines:
+
+   ```json
+   "instance": "second",
+   "mediamtx_port_offset": 10,
+   ```
+
+   Use a different number for each extra stream: 10, 20, 30...
+4. Start it: `./radiofull-headless.sh --instance second start`
+
+Everyday commands:
 
 ```bash
-./radiofull-headless.sh --instance second start   # or stop | restart | status | logs radio | install-systemd
-./radiofull-headless.sh --all status              # the main stream and every config.*.json
-./radiofull-headless.sh instances                 # list them
+./radiofull-headless.sh --instance second status     # or stop, restart, logs radio
+./radiofull-headless.sh --all start                  # start every stream (also: stop, status, restart)
+./radiofull-headless.sh instances                    # list the streams
 ```
 
-A named instance shares nothing with the others at run time:
+To start a stream at boot: `./radiofull-headless.sh --instance second install-systemd`.
 
-- its own MediaMTX, configured from `mediamtx/mediamtx.yml` with the ports shifted by `mediamtx_port_offset`
-  (RTMP 1935, RTSP 8554, API 9997) and HLS, WebRTC, SRT and MoQ turned off (`mediamtx/instances/NAME/`). Give each
-  instance its own offset (10, 20, 30...). OBS streams to `rtmp://SERVER:(1935 + offset)/laptop` for that instance;
-- its own cache folder, `~/.cache/music-livestream/instances/NAME` unless `cache_dir` is set: resume point, loudness
-  cache and bucket downloads. The bucket cost guard counts per cache folder, so two instances on one bucket can
-  together use up to twice the configured share of the free tier;
-- its own logs (`logs/NAME/`), PID files (`.radiofull/NAME/`) and systemd units (`radio-NAME.target`).
+Good to know:
 
-The main stream (`config.json`, no `instance`) runs exactly as before. Each stream encodes its own video: check that
-the machine has the CPU for all of them (`./radiofull-headless.sh --all status`, and the `cpu` figures in the
-`WARNING` lines). `radiofull-windows.sh` and `python3 -m livestream.service` only know the main stream.
+- Each stream does its own video encoding: check with `top` that the machine copes with all of them.
+- OBS for that stream: use port 1935 + the offset, e.g. `rtmp://SERVER:1945/laptop` for offset 10.
+- The extra configs (`config.*.json`) are not committed to git: they contain stream keys.
+
+> Details: each extra stream gets its own MediaMTX (`mediamtx/instances/NAME/`, ports 1935/8554/9997 + offset),
+> cache folder (`instances/NAME` inside `cache_dir`), logs (`logs/NAME/`) and
+> systemd units (`radio-NAME.target`). Two streams on the same bucket each count their own requests, so together
+> they can use up to twice the configured share of the free tier. `radiofull-windows.sh` and
+> `python3 -m livestream.service` only run the main stream.
 
 ## Lighter on CPU
 
