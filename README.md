@@ -2,6 +2,17 @@
 
 Streams the tracks of a music folder (all subfolders are scanned) over looping background videos, with cover art and track titles.
 
+## Quick start
+
+1. Install: `pip install -r requirements.txt` (plus `ffmpeg`, and MediaMTX at `mediamtx/mediamtx`).
+2. Copy `config.example.json` to `config.json`, then fill in your music folder, background videos and stream key
+   (see [Configure](#configure)).
+3. Start: `./radiofull-headless.sh start`
+4. Check: `./radiofull-headless.sh status` and `./radiofull-headless.sh logs radio`
+5. Stop: `./radiofull-headless.sh stop`
+
+Always start and stop it as the same user (not once as `rdpuser` and once with `sudo`).
+
 ## Requirements
 
 - Linux, `python3`, `ffmpeg` + `ffprobe`
@@ -87,6 +98,112 @@ compressed rotations kept, without restarting anything. `install-systemd` sets i
 If the radio process itself restarts (crash, out-of-memory kill, deploy, restart), it carries on with the track
 that was playing, 8 s before where it stopped, instead of starting a new random one (`cache_dir/resume.json`;
 not after 15 minutes off, nor more than 3 times at the same place).
+
+## Send one stream to several platforms
+
+Easiest: `./streams.sh add main youtube` (see [the terminal manager](#manage-streams-and-destinations-from-the-terminal)).
+By hand: in `config.json`, put all the stream URLs in `output_url`, as a list:
+
+```json
+"output_url": [
+  "rtmp://live.restream.io/live/KEY_1",
+  "rtmp://a.rtmp.youtube.com/live2/KEY_2"
+]
+```
+
+Then restart: `./radiofull-headless.sh restart`. That's all.
+
+If one platform fails, only that one is retried; the others keep streaming. In the logs it shows as
+`WARNING output-forward-restart`.
+
+> How it works: the video is encoded once, then copied to each URL (no extra CPU, a bit more upload).
+> With a single URL nothing changes.
+
+## Run several streams at the same time
+
+Each stream is fully independent (its own music, videos, stream key, logs). The first stream is `config.json`, as
+usual. For each extra stream:
+
+1. Create it: `./streams.sh new second` (any short lowercase name)
+2. Add where it goes: `./streams.sh add second youtube` (or another platform, see below)
+3. Start it: `./streams.sh start second`
+
+`new` copies the main stream's settings, so it plays the same music and videos until you change them in
+`config.second.json`. By hand instead: copy `config.json` to `config.second.json` and add `"instance": "second"`
+and `"mediamtx_port_offset": 10` (a different number for each extra stream: 10, 20, 30...).
+
+Everyday commands:
+
+```bash
+./radiofull-headless.sh --instance second status     # or stop, restart, logs radio
+./radiofull-headless.sh --all start                  # start every stream (also: stop, status, restart)
+./radiofull-headless.sh instances                    # list the streams
+```
+
+To start a stream at boot: `./radiofull-headless.sh --instance second install-systemd`.
+
+Good to know:
+
+- Each stream does its own video encoding: check with `top` that the machine copes with all of them.
+- OBS for that stream: use port 1935 + the offset, e.g. `rtmp://SERVER:1945/laptop` for offset 10.
+- The extra configs (`config.*.json`) are not committed to git: they contain stream keys.
+
+> Details: each extra stream gets its own MediaMTX (`mediamtx/instances/NAME/`, ports 1935/8554/9997 + offset),
+> cache folder (`instances/NAME` inside `cache_dir`), logs (`logs/NAME/`) and
+> systemd units (`radio-NAME.target`). Two streams on the same bucket each count their own requests, so together
+> they can use up to twice the configured share of the free tier. `radiofull-windows.sh` and
+> `python3 -m livestream.service` only run the main stream.
+
+## A stream of videos, one after the other (no overlay)
+
+A stream can also play video files as they are, with their own sound: no overlay, no background, no music. Handy
+for a second channel next to the radio.
+
+1. Create it from a folder of videos (subfolders included):
+
+   ```bash
+   ./streams.sh new films --playlist /home/radio/videos
+   ```
+
+   or from a folder of the bucket: `./streams.sh new films --playlist bucket:videos/` (the bucket settings are
+   copied from the main stream).
+2. Add where it goes: `./streams.sh add films youtube`
+3. Start it: `./streams.sh start films`
+
+The videos are shuffled and each one plays once per round. After a restart it carries on with the video that was
+playing. Any size, frame rate or format FFmpeg can read works; everything goes out at the stream's `video_size` and
+`video_fps` (black bars where the shape differs). A file that cannot be played is skipped (`WARNING playlist-skip`).
+
+> CPU: the video is encoded once (no overlay, no second encode), so a playlist costs roughly half of the radio or
+> less. The file being read is decoded and resized too: smaller files, or a smaller `video_size`, cost less.
+> In the config this is `"mode": "playlist"` with `"video_dir"` (or the bucket settings and `r2_prefix`).
+
+## Manage streams and destinations from the terminal
+
+`./streams.sh` sets up the streams and where they are sent (platform + stream key). Everything else (music,
+videos, overlay) stays in the web editor.
+
+Run it without anything for a simple menu:
+
+```bash
+./streams.sh
+```
+
+Or use one command at a time:
+
+```bash
+./streams.sh list                      # all streams: port, running or not, destinations
+./streams.sh new second                # new stream, copied from the main one (without its stream keys)
+./streams.sh add second youtube        # asks for the YouTube stream key (typed hidden)
+./streams.sh add second rtmp://host/app/KEY   # any other platform: the full URL
+./streams.sh dest second               # its destinations (keys hidden)
+./streams.sh remove second 1           # remove destination number 1
+./streams.sh start second              # also: stop, restart, status
+./streams.sh delete second             # stop it and remove its config
+```
+
+Platforms known by name: `restream`, `youtube`, `twitch`, `facebook`. The stream called `main` is `config.json`.
+After changing the destinations of a running stream, restart it. Each save keeps the previous file as `.bak`.
 
 ## Lighter on CPU
 

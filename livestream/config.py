@@ -17,6 +17,10 @@ X264_PRESETS = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"
 _BITRATE = re.compile(r"^\d+(\.\d+)?[kKmM]?$")
 _SIZE = re.compile(r"^(\d+)x(\d+)$")
 _PROFILE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+_INSTANCE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
+_STREAM_URL = re.compile(r"^(rtmps?|udp|tcp|srt)://\S+$")
+# Options holding a list, written as a JSON list or a comma-separated string.
+LIST_OPTIONS = ("background_videos", "output_url")
 DEFAULT_MENU_TEXT = "45 to 33 rpm\npopuri music"
 MENU_MAX_LINES = 4
 MENU_MAX_LENGTH = 200
@@ -47,8 +51,17 @@ class Option:
     multiline: bool = False  # free text over several lines
 
 
+MODES = ("radio", "playlist")
+
 OPTIONS: List[Option] = [
     # -- Stream ---------------------------------------------------------------
+    Option("mode", str, "radio", "Stream", "Stream type",
+           "radio: music tracks over looping background videos, with the overlay. playlist: video files played "
+           "one after the other, as they are (no overlay), from video_dir or the bucket.",
+           choices=MODES, profile_override=False),
+    Option("video_dir", str, None, "Stream", "Video folder",
+           "playlist mode: folder scanned (recursively) for video files, played shuffled, each once per pass. "
+           "Not used when a bucket is set.", path="dir", profile_override=False),
     Option("music_dir", str, None, "Stream", "Music folder",
            "Folder scanned (recursively) for audio tracks. Not used when an R2 bucket is set.",
            path="dir", profile_override=False),
@@ -100,14 +113,27 @@ OPTIONS: List[Option] = [
     Option("loudness_max_gain", float, 9.0, "Audio", "Max boost (dB)", "Never boost a quiet track more than this.",
            minimum=0, maximum=30),
     # -- Switcher -------------------------------------------------------------
-    Option("output_url", str, None, "Switcher", "Final destination URL", "Where the source switcher sends the selected "
-           "source (OBS when it streams, otherwise the radio), e.g. rtmp://live.restream.io/live/KEY. With the switcher, "
-           "the radio's destination URL is the local MediaMTX radio path: rtmp://127.0.0.1:1935/radio.",
+    Option("output_url", str, None, "Switcher", "Final destination URLs", "Where the source switcher sends the selected "
+           "source (OBS when it streams, otherwise the radio), e.g. rtmp://live.restream.io/live/KEY. Several "
+           "destinations: a JSON list or comma-separated; the stream is encoded once and copied to each, and one "
+           "failing destination never affects the others. With the switcher, the radio's destination URL is the "
+           "local MediaMTX radio path: rtmp://127.0.0.1:1935/radio (plus the instance's port offset).",
            nullable=True, secret=True),
     Option("takeover_delay", float, 1.0, "Switcher", "OBS takeover delay (s)",
            "OBS must stream steadily this long before it replaces the radio.", minimum=0, maximum=30),
     Option("release_timeout", float, 3.0, "Switcher", "OBS loss timeout (s)",
            "Go back to the radio when OBS sends nothing for this long.", minimum=1, maximum=60),
+    # -- Instance -------------------------------------------------------------
+    Option("instance", str, None, "Instance", "Instance name",
+           "Empty for the main stream. A name (lowercase letters, digits, - and _) makes this config an independent "
+           "stream on the same machine: its own MediaMTX (ports shifted by the offset below), cache folder "
+           "(instances/NAME inside cache_dir), logs and "
+           "processes. Start it with: ./radiofull-headless.sh --instance NAME start (reads config.NAME.json).",
+           nullable=True, profile_override=False),
+    Option("mediamtx_port_offset", int, 0, "Instance", "MediaMTX port offset",
+           "Added to the MediaMTX ports of this instance (RTMP 1935, RTSP 8554, API 9997); each instance on a machine "
+           "needs its own, e.g. 10, 20, 30. OBS then streams to rtmp://SERVER:(1935 + offset)/laptop.",
+           minimum=0, maximum=5000, profile_override=False),
     # -- Stability ------------------------------------------------------------
     Option("stall_timeout", float, 15.0, "Stability", "Stall timeout (s)", "Restart the encoder if no frame goes out for this long.",
            minimum=3, maximum=300),
@@ -120,7 +146,7 @@ OPTIONS: List[Option] = [
            "instead of the music folder. The bucket is listed at startup and each next track is fully "
            "downloaded while the current one plays.",
            nullable=True, profile_override=False),
-    Option("r2_prefix", str, None, "Bucket storage", "Folder (prefix)", "Only use objects under this folder, e.g. music/.",
+    Option("r2_prefix", str, None, "Bucket storage", "Folder (prefix)", "Only use objects under this folder, e.g. music/ (or videos/ for a playlist).",
            nullable=True, profile_override=False),
     Option("r2_account_id", str, None, "Bucket storage", "Cloudflare account ID",
            "For R2: from the R2 page of the Cloudflare dashboard (endpoint "
@@ -167,11 +193,25 @@ def _flatten_list(value: Any) -> Any:
     return value
 
 
-def parse_background_videos(value: Optional[str]) -> List[str]:
-    """The paths of a comma-separated background_videos value."""
+def parse_list(value: Any) -> List[str]:
+    """The items of a list option (JSON list or comma-separated string)."""
     if not value:
         return []
-    return [path.strip() for path in str(_flatten_list(value)).split(",") if path.strip()]
+    return [item.strip() for item in str(_flatten_list(value)).split(",") if item.strip()]
+
+
+def parse_background_videos(value: Optional[str]) -> List[str]:
+    """The paths of a comma-separated background_videos value."""
+    return parse_list(value)
+
+
+def output_targets(settings: Any) -> List[str]:
+    """The switcher's destinations (output_url), in order, without duplicates."""
+    targets: List[str] = []
+    for url in parse_list(getattr(settings, "output_url", None)):
+        if url not in targets:
+            targets.append(url)
+    return targets
 
 
 def background_sources(settings: Any) -> List[str]:
@@ -192,7 +232,7 @@ def _to_bool(value) -> bool:
 
 def _validate_value(option: Option, value: Any, check_paths: bool) -> Tuple[Any, Optional[str]]:
     """Return (normalized value, error message or None)."""
-    if option.name == "background_videos":
+    if option.name in LIST_OPTIONS:
         value = _flatten_list(value)
     if value is None or (isinstance(value, str) and value.strip() == ""):
         if option.required:
@@ -235,8 +275,14 @@ def _validate_value(option: Option, value: Any, check_paths: bool) -> Tuple[Any,
         value = "\n".join(lines)
         if len(value) > MENU_MAX_LENGTH:
             return None, f"must be at most {MENU_MAX_LENGTH} characters"
-    if option.name in ("rtmp_url", "output_url") and not re.match(r"^(rtmps?|udp|tcp|srt)://\S+$", value):
+    if option.name == "rtmp_url" and not _STREAM_URL.match(value):
         return None, "must start with rtmp://, rtmps://, udp://, tcp:// or srt://"
+    if option.name == "output_url":
+        for url in parse_list(value):
+            if not _STREAM_URL.match(url):
+                return None, "each URL must start with rtmp://, rtmps://, udp://, tcp:// or srt://"
+    if option.name == "instance" and not _INSTANCE_NAME.match(value):
+        return None, "must be lowercase letters, digits, - and _ (at most 31, starting with a letter or digit)"
     if check_paths and option.path:
         path = Path(value).expanduser()
         if option.path == "dir" and not path.is_dir():
@@ -279,12 +325,22 @@ def validate_config(data: Any, check_paths: bool = True, base_dir: Optional[Path
         elif value is not None:
             clean[option.name] = value
 
-    if "music_dir" not in errors and not clean.get("music_dir") and not clean.get("r2_bucket"):
+    playlist = clean.get("mode") == "playlist"
+    if playlist:
+        if "video_dir" not in errors and not clean.get("video_dir") and not clean.get("r2_bucket"):
+            errors["video_dir"] = "is required in playlist mode (unless a bucket is set)"
+        if not clean.get("output_url") and "output_url" not in errors:
+            errors["output_url"] = "is required in playlist mode (where the videos are sent)"
+        errors.pop("rtmp_url", None)  # the radio's local hop: not used by a playlist
+    elif "music_dir" not in errors and not clean.get("music_dir") and not clean.get("r2_bucket"):
         errors["music_dir"] = "is required (unless a bucket is set)"
     if clean.get("r2_bucket") and not clean.get("r2_endpoint") and not clean.get("r2_account_id"):
         errors["r2_account_id"] = "is required for Cloudflare R2 (or set an S3 endpoint)"
 
-    if not errors.get("background_videos") and not errors.get("background_video") and not (
+    if clean.get("mediamtx_port_offset") and not clean.get("instance"):
+        errors["mediamtx_port_offset"] = "only applies to a named instance (set instance)"
+
+    if not playlist and not errors.get("background_videos") and not errors.get("background_video") and not (
         clean.get("background_videos") or clean.get("background_video")
     ):
         errors["background_videos"] = "is required (or background_video for a single video)"
@@ -382,7 +438,7 @@ def load_config_file(path: Path, profile: Optional[str] = None) -> Tuple[dict, O
 def option_value(option: Option, config: dict) -> Any:
     """The value of `option` in a (profile-applied) config, or its default."""
     value = config.get(option.name)
-    if option.name == "background_videos":
+    if option.name in LIST_OPTIONS:
         value = _flatten_list(value)
     if value is None or value == "":
         return option.default
@@ -423,16 +479,31 @@ def parse_args(argv=None) -> argparse.Namespace:
         if option.name not in args.cli_options:
             setattr(args, option.name, option_value(option, config))
 
+    playlist = args.mode == "playlist"
     missing = [
         "--" + option.name.replace("_", "-")
         for option in OPTIONS
         if option.required and getattr(args, option.name) in (None, "")
+        and not (playlist and option.name == "rtmp_url")
     ]
-    if not args.music_dir and not args.r2_bucket:
-        missing.insert(0, "--music-dir (or --r2-bucket)")
-    if not background_sources(args):
-        missing.append("--background-videos (or --background-video)")
+    if playlist:
+        if not args.video_dir and not args.r2_bucket:
+            missing.insert(0, "--video-dir (or --r2-bucket)")
+        if not output_targets(args):
+            missing.append("--output-url")
+    else:
+        if not args.music_dir and not args.r2_bucket:
+            missing.insert(0, "--music-dir (or --r2-bucket)")
+        if not background_sources(args):
+            missing.append("--background-videos (or --background-video)")
     if missing:
         parser.error("Missing required values. Provide them via CLI or config JSON: " + ", ".join(missing))
+    if args.instance is not None and not _INSTANCE_NAME.match(args.instance):
+        parser.error(f"--instance {args.instance!r}: use lowercase letters, digits, - and _")
+
+    # A named instance never shares its cache with another stream (resume point,
+    # bucket track eviction), even when its config was copied from the main one.
+    if args.instance:
+        args.cache_dir = str(Path(args.cache_dir).expanduser() / "instances" / args.instance)
 
     return args
