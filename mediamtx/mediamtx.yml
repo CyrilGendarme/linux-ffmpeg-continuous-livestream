@@ -6,8 +6,14 @@ logFile: mediamtx.log
 sysLogPrefix: mediamtx
 dumpPackets: false
 readTimeout: 10s
-writeTimeout: 10s
-writeQueueSize: 512
+# A reader that falls behind (the switcher's output encoder starved of CPU,
+# e.g. at a track change on a busy server) gets packets queued, not dropped:
+# dropped packets are seconds of stream viewers never get (audio cut, next
+# track already on screen). The queue counts RTP packets: the radio's ~11 Mbps
+# is ~950 per second, so 32768 holds ~35 s (memory only used while behind).
+# The reader may stop reading that long before its connection is closed.
+writeTimeout: 30s
+writeQueueSize: 32768
 udpMaxPayloadSize: 1452
 udpReadBufferSize: 0
 runOnConnect: null

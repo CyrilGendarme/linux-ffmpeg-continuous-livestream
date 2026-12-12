@@ -102,6 +102,7 @@ def _font(path: str, size: int, opsz: Optional[float]) -> ImageFont.FreeTypeFont
     return _FONT_CACHE[key]
 
 
+@functools.lru_cache(maxsize=None)
 def _metrics(path: str, size: int) -> Tuple[int, int]:
     """Chrome rounds hhea ascent/descent separately (all fonts here set USE_TYPO_METRICS = hhea)."""
     import struct
@@ -150,9 +151,14 @@ def _break_points(text: str) -> List[int]:
 
 def wrap(style: TextStyle, text: str, max_width: float) -> List[str]:
     """Greedy line breaking like Chrome: trailing spaces hang, unbreakable words overflow."""
+    return list(_wrap(style, text, max_width))
+
+
+@functools.lru_cache(maxsize=4096)
+def _wrap(style: TextStyle, text: str, max_width: float) -> Tuple[str, ...]:
     text = collapse_whitespace(text)
     if not text:
-        return []
+        return ()
     lines: List[str] = []
     start = 0
     while start < len(text):
@@ -167,7 +173,7 @@ def wrap(style: TextStyle, text: str, max_width: float) -> List[str]:
             end = len(text)
         lines.append(text[start:end].rstrip(" "))
         start = end
-    return lines
+    return tuple(lines)
 
 
 def draw_line(
@@ -354,6 +360,9 @@ class NowPlayingPanel:
         self.cover_token = "fallback"  # identifies cover_image in cache keys
         self.cover_background = False  # set to #111 on the first refresh
         self._opacity = (1.0, 1.0, 0.0, 0.0)  # from, to, start_ms, duration_ms
+        # Rendering caches (the animation redraws the panel up to every frame).
+        self._top: Optional[Tuple[Tuple[str, ...], Image.Image, float]] = None  # (menu, image, y below it)
+        self._cover_fit: Optional[Tuple[Image.Image, int, Image.Image]] = None  # (source, height, resized)
 
     # -- cover (refreshAlbumCover) ------------------------------------------
     def cover_opacity(self) -> float:
@@ -418,10 +427,12 @@ class NowPlayingPanel:
         self.animation_queue.then(task)
 
     # -- rendering ----------------------------------------------------------
-    def render(self) -> Image.Image:
+    def _render_top(self, content_w: int) -> Tuple[Image.Image, float]:
+        """The panel with only its two menu blocks drawn, and the y below them (cached per menu)."""
+        if self._top is not None and self._top[0] == self.menu:
+            return self._top[1], self._top[2]
         image = Image.new("RGBA", (PANEL_W, CANVAS_H), (0, 0, 0, 0))
         draw = ImageDraw.Draw(image)
-        content_w = PANEL_W - 24 - 2 * 12  # margin-right 24, padding 12 + 12
 
         def block(y: float, title_runs, body_lines: List[str]) -> float:
             """A .menu-container: padding 8/12, Staatliches title then DMSans lines. Returns height."""
@@ -444,6 +455,22 @@ class NowPlayingPanel:
         # Like Share Follow Love
         y += 24
         y += block(y, [("Like ", WHITE), ("Share ", RED), ("Follow ", WHITE), ("Love", RED)], []) + 12
+        self._top = (self.menu, image, y)
+        return image, y
+
+    def _fitted_cover(self, height: int) -> Image.Image:
+        """The cover stretched to 230 x `height` (object-fit: fill), cached; callers must not modify it."""
+        cached = self._cover_fit
+        if cached is None or cached[0] is not self.cover_image or cached[1] != height:
+            cached = (self.cover_image, height, self.cover_image.resize((230, height), Image.BILINEAR))
+            self._cover_fit = cached
+        return cached[2]
+
+    def render(self) -> Image.Image:
+        content_w = PANEL_W - 24 - 2 * 12  # margin-right 24, padding 12 + 12
+        top, y = self._render_top(content_w)
+        image = top.copy()
+        draw = ImageDraw.Draw(image)
 
         # Now Playing (flex-grow: 1) and the cover (230px, may shrink).
         info_y = y + 12
@@ -480,8 +507,9 @@ class NowPlayingPanel:
                 draw.rectangle([0, top, 229, top + height - 1], fill=BOX)
             opacity = self.cover_opacity()
             if opacity > 0:
-                cover = self.cover_image.resize((230, height), Image.BILINEAR)  # object-fit: fill
+                cover = self._fitted_cover(height)
                 if opacity < 1:
+                    cover = cover.copy()
                     alpha = cover.getchannel("A").point(lambda value: round(value * opacity))
                     cover.putalpha(alpha)
                 image.alpha_composite(cover, (0, top))
@@ -552,6 +580,7 @@ class TypewriterTitle:
         self.start_timer: Optional[int] = None
         self._backdrop = (0.0, 0.0, 0.0, 0.0)  # from, to, start_ms, duration_ms
         self._backdrop_timer: Optional[int] = None
+        self._mask: Optional[Tuple[str, Image.Image]] = None  # (text, render_mask() of it)
         self._step()  # "optional initial animation"
 
     # -- dark backdrop -------------------------------------------------------
@@ -665,6 +694,13 @@ class TypewriterTitle:
             top += WORD.line_height
         return mask
 
+    def mask(self) -> Image.Image:
+        """render_mask() of the current text, cached (a fade redraws the same text on every frame)."""
+        text = self.element.text
+        if self._mask is None or self._mask[0] != text:
+            self._mask = (text, self.render_mask())
+        return self._mask[1]
+
     def render(self, backdrop_alpha: Optional[int] = None) -> Image.Image:
         """The title over its dark backdrop, as a full-canvas RGBA image."""
         if backdrop_alpha is None:
@@ -735,15 +771,32 @@ def to_yuva420p(image: Image.Image) -> bytes:
     ))
 
 
+@functools.lru_cache(maxsize=256)
+def _title_luts(backdrop_alpha: int) -> Tuple[List[int], List[int]]:
+    """Luma and alpha of white text over the backdrop, for each text coverage 0-255.
+
+    Compositing is per pixel, so TypewriterTitle.render() applied to a strip of
+    the 256 coverage values gives the exact result for any pixel of the frame.
+    """
+    strip = Image.frombytes("L", (256, 1), bytes(range(256)))
+    text = Image.new("RGBA", (256, 1), (255, 255, 255, 0))
+    text.putalpha(strip)
+    backdrop = Image.new("RGBA", (256, 1), (BACKDROP_GREY,) * 3 + (backdrop_alpha,))
+    image = Image.alpha_composite(backdrop, text)
+    return list(image.getchannel("R").point(_LIMITED_Y).tobytes()), list(image.getchannel("A").tobytes())
+
+
 def title_yuva420p(title: "TypewriterTitle", backdrop_alpha: int) -> bytes:
     """Raw yuva420p frame of the centre title over its backdrop (full canvas)."""
     if backdrop_alpha <= 0:
         if not title.element.text:
             return _TITLE_EMPTY
         # White text alone: constant luma, the mask is its alpha.
-        return _TITLE_WHITE + _TITLE_CHROMA + title.render_mask().tobytes()
-    image = title.render(backdrop_alpha)
-    return image.getchannel("R").point(_LIMITED_Y).tobytes() + _TITLE_CHROMA + image.getchannel("A").tobytes()
+        return _TITLE_WHITE + _TITLE_CHROMA + title.mask().tobytes()
+    # Same pixels as title.render(backdrop_alpha), without two full-canvas RGBA images per frame.
+    mask = title.mask()
+    luma, alpha = _title_luts(backdrop_alpha)
+    return mask.point(luma).tobytes() + _TITLE_CHROMA + mask.point(alpha).tobytes()
 
 
 def display_text(fields: Dict[str, str]) -> str:
