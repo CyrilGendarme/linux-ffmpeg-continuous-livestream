@@ -132,6 +132,32 @@ class BackgroundFeedTest(unittest.TestCase):
         self.assertIn(16, lumas)
 
 
+class RawLoopTest(unittest.TestCase):
+    """Raw background files (background_raw_cache) are played in a loop, spliced and through fades."""
+
+    def write_loop(self, folder: Path, name: str, values) -> Path:
+        path = folder / f"{name}.yuv"
+        path.write_bytes(b"".join(bytes([value] * 8 + [128] * 4) for value in values))
+        return path
+
+    def test_raw_file_loops_without_a_decoder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            loop = self.write_loop(Path(folder), "a", [20, 40, 60])
+            feed = BackgroundFeed([loop], SIZE, FPS)
+            self.assertEqual(luma_frames(feed, 8), [20, 40, 60, 20, 40, 60, 20, 40])
+
+    def test_fade_between_raw_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first = self.write_loop(Path(folder), "a", [200])
+            second = self.write_loop(Path(folder), "b", [100])
+            feed = BackgroundFeed([first, second], SIZE, FPS)
+            feed.track_changed(Path("t1.mp3"))
+            feed.track_changed(Path("t2.mp3"))
+            lumas = luma_frames(feed, 12)
+            self.assertEqual(lumas[3], 16)  # faded to black
+            self.assertEqual(lumas[-1], 100)  # then the second loop
+
+
 class ConfigTest(unittest.TestCase):
     def test_sources_from_list_string_or_single_video(self):
         self.assertEqual(background_sources(SimpleNamespace(background_videos="a.mp4, b c.mp4 ,", background_video="z.mp4")),

@@ -23,6 +23,7 @@ from .ffmpeg import (
     PCM_SAMPLE_RATE,
     build_background_command,
     build_background_decoder_command,
+    build_background_raw_command,
     build_ffmpeg_command,
     low_priority,
     overlay_fps,
@@ -97,9 +98,64 @@ def prepare_background(argv, source: Optional[str] = None) -> Path:
     return background
 
 
+def prepare_raw_background(background: Path, size: str) -> Path:
+    """The prepared loop decoded once into raw frames (cached next to it): played without a decoder."""
+    raw = background.with_suffix(RAW_BACKGROUND_SUFFIX)
+    width, height = (int(value) for value in size.split("x"))
+    frame_size = width * height * 3 // 2
+    if raw.exists() and raw.stat().st_size and raw.stat().st_size % frame_size == 0:
+        return raw
+    announce(f"Decoding background loop once into raw frames ({raw.name})...")
+    partial = raw.with_suffix(".partial" + RAW_BACKGROUND_SUFFIX)
+    subprocess.run(low_priority(build_background_raw_command(background, partial)), check=True)
+    if not partial.stat().st_size or partial.stat().st_size % frame_size:
+        partial.unlink()
+        raise ValueError(f"Decoding {background.name} gave a partial frame: is background_size right?")
+    partial.replace(raw)
+    return raw
+
+
 def prepare_backgrounds(argv, sources: Optional[Sequence[str]] = None) -> List[Path]:
-    """Prepare every background video up front (cached), so a switch never waits for a conversion."""
-    return [prepare_background(argv, source) for source in (sources or background_sources(argv))]
+    """Prepare every background video up front (cached), so a switch never waits for a conversion.
+
+    With background_raw_cache, the loops come as raw frame files (for BackgroundFeed only).
+    """
+    prepared = [prepare_background(argv, source) for source in (sources or background_sources(argv))]
+    if getattr(argv, "background_raw_cache", False):
+        prepared = [prepare_raw_background(background, argv.background_size) for background in prepared]
+    # Raw loops are big (~0.75 GB each): drop the ones no longer in the playlist.
+    # One still playing is only unlinked; it stays readable until closed.
+    keep = {path.name for path in prepared}
+    for stale in Path(argv.cache_dir).expanduser().glob(f"background-*{RAW_BACKGROUND_SUFFIX}"):
+        if stale.name not in keep:
+            stale.unlink(missing_ok=True)
+    return prepared
+
+
+RAW_BACKGROUND_SUFFIX = ".yuv"
+
+
+class RawLoop:
+    """A raw background file read in a loop, with the bits of subprocess.Popen that BackgroundFeed uses.
+
+    Frames are moved from the file (in the page cache, i.e. RAM, once read)
+    to the encoder's pipe by os.splice: no decoder, no copy through Python.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.stdout = open(path, "rb", buffering=0)
+
+    def rewind(self) -> None:
+        self.stdout.seek(0)
+
+    def poll(self) -> None:
+        return None
+
+    def kill(self) -> None:
+        pass
+
+    def wait(self, timeout: Optional[float] = None) -> int:
+        return 0
 
 class OverlayFeed:
     """Owns the overlay renderer (it survives encoder restarts) and streams its frames.
@@ -287,7 +343,9 @@ class BackgroundFeed:
         with self._lock:
             self._new_playlist = list(playlist)
 
-    def _start(self, background: Path) -> subprocess.Popen:
+    def _start(self, background: Path):
+        if background.suffix == RAW_BACKGROUND_SUFFIX:
+            return RawLoop(background)
         process = subprocess.Popen(
             build_background_decoder_command(background), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0
         )
@@ -310,6 +368,9 @@ class BackgroundFeed:
                     return None
                 raise
             if not moved:
+                if isinstance(process, RawLoop) and remaining == self.frame_size:
+                    process.rewind()  # end of the loop: start it again
+                    continue
                 return False
             remaining -= moved
         return True
@@ -319,6 +380,9 @@ class BackgroundFeed:
         while filled < self.frame_size:
             count = process.stdout.readinto(frame[filled:])
             if not count:
+                if isinstance(process, RawLoop) and filled == 0:
+                    process.rewind()
+                    continue
                 return False
             filled += count
         return True

@@ -210,6 +210,10 @@ After changing the destinations of a running stream, restart it. Each save keeps
 - `overlay_fps` (e.g. 15): the text overlays are piped at this rate (~4 MB per frame) and FFmpeg repeats each frame
   until the next one; the typing animations look the same.
 - Background frames go from their decoder to the encoder inside the kernel (`os.splice`), not through Python.
+- `"background_raw_cache": true` trades RAM for CPU: each background loop is decoded once into a raw file (cache
+  folder) that the system keeps in RAM, and played from there with no decoder: about 15% of a CPU core less. Size:
+  ~1.4 MB per frame at the default `background_size` 1280x720, so ~0.75 GB for an 18 s loop at 30 fps (2.25x at
+  1920x1080). Raw files of loops no longer in the playlist are deleted.
 - Loudness measurement, overlay pre-rendering and background preparation run at the lowest priority.
 
 ## Incidents

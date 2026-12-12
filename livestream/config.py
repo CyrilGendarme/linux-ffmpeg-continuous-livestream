@@ -105,6 +105,10 @@ OPTIONS: List[Option] = [
     Option("background_size", str, "1280x720", "Video", "Background resolution",
            "The background loop is decoded at this size, then scaled up under the overlay; smaller uses less CPU.",
            pattern="size"),
+    Option("background_raw_cache", bool, False, "Video", "Background as raw frames",
+           "Decode each background loop once into raw frames (a cache file the system keeps in RAM) instead of "
+           "decoding it continuously: ~10-20% of a CPU core less, for ~1.4 MB per frame at 1280x720 "
+           "(~0.75 GB per 18 s loop at 30 fps; 2.25x that at 1920x1080)."),
     # -- Audio ----------------------------------------------------------------
     Option("audio_bitrate", str, "160k", "Audio", "Audio bitrate", "AAC bitrate, e.g. 160k (Mixcloud: 320k).", pattern="bitrate"),
     Option("loudness_normalize", bool, True, "Audio", "Normalize loudness", "Measure each track once and even out volume."),

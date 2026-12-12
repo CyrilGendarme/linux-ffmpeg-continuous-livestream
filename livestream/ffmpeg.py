@@ -113,6 +113,17 @@ def build_background_decoder_command(background: Path) -> List[str]:
     ]
 
 
+def build_background_raw_command(background: Path, output: Path) -> List[str]:
+    """Decode a prepared background loop once into raw yuv420p frames (see background_raw_cache)."""
+    return [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(background),
+        "-map", "0:v:0",
+        "-f", "rawvideo", "-pix_fmt", "yuv420p",
+        str(output),
+    ]
+
+
 # Quality of the radio's hop to a local MediaMTX (see is_local_rtmp): high
 # enough that the switcher's re-encode does not see the difference.
 INTERMEDIATE_CRF = 18
