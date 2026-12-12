@@ -1,7 +1,6 @@
 import shutil
 from pathlib import Path
 from typing import List, Optional
-from urllib.parse import urlsplit
 
 from .overlay import CANVAS_H, COUNTDOWN_H, COUNTDOWN_W, COUNTDOWN_Y, PANEL_W, PANEL_X, TITLE_H, TITLE_W
 
@@ -124,41 +123,28 @@ def build_background_raw_command(background: Path, output: Path) -> List[str]:
     ]
 
 
-# Quality of the radio's hop to a local MediaMTX (see is_local_rtmp): high
-# enough that the switcher's re-encode does not see the difference.
-INTERMEDIATE_CRF = 18
+def _encoder_args(stream_url: str, output_format: str, settings) -> List[str]:
+    """The one encoding of the outgoing stream: the radio, the OBS relay and the offline clip all use it.
 
-
-def is_local_rtmp(url: str) -> bool:
-    """RTMP to this machine: the radio feeding MediaMTX, re-encoded by the switcher before leaving it."""
-    parts = urlsplit(url)
-    return parts.scheme.lower() == "rtmp" and parts.hostname in {"127.0.0.1", "localhost", "::1"}
-
-
-def _encoder_args(stream_url: str, output_format: str, settings, intermediate: bool = False) -> List[str]:
-    """Output encoding shared by the radio encoder and the switcher's output encoder.
-
-    `intermediate`: the stream is re-encoded downstream, so encode as cheaply
-    as possible (ultrafast, constant quality: bandwidth is free locally)
-    instead of at the destination's constant bitrate.
+    The switcher copies whichever of them is on air to the destination
+    without re-encoding, so they must produce the very same H.264 parameters
+    (same settings give the same SPS/PPS): one stream for the destination
+    across every switch. SPS/PPS are also repeated on each keyframe (the
+    stream is cut between sources on keyframes; MPEG-TS has no global header).
     """
     fps = f"{settings.video_fps:g}"
     bitrate = settings.video_bitrate
     # Buffer = 1s of bitrate (OBS's CBR default) keeps the rate steady second to second.
     bufsize = settings.video_bufsize or bitrate
-    x264_params = []
-    if output_format == "mpegts":
-        # MPEG-TS has no global header: repeat SPS/PPS on keyframes so a
-        # viewer joining mid-stream can decode. FLV/RTMP carries them already.
-        x264_params.append("repeat-headers=1")
-    if intermediate:
-        rate = ["-preset", "ultrafast", "-crf", str(INTERMEDIATE_CRF)]
-    else:
-        if settings.rc_lookahead is not None:
-            x264_params.append(f"rc-lookahead={settings.rc_lookahead}")
-        # Constant bitrate: ingest servers expect a steady rate.
-        x264_params.append("nal-hrd=cbr")
-        rate = ["-preset", settings.video_preset, "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bufsize]
+    # Display tags set explicitly: otherwise each source signals what its input carried
+    # (the offline clip BT.709 from its video file, OBS square pixels from scaling).
+    # BT.709 is what players assume for HD anyway.
+    x264_params = ["repeat-headers=1", "sar=1/1", "colorprim=bt709", "transfer=bt709", "colormatrix=bt709", "range=tv"]
+    if settings.rc_lookahead is not None:
+        x264_params.append(f"rc-lookahead={settings.rc_lookahead}")
+    # Constant bitrate: ingest servers expect a steady rate.
+    x264_params.append("nal-hrd=cbr")
+    rate = ["-preset", settings.video_preset, "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bufsize]
 
     is_network = stream_url.split(":", 1)[0].lower() in {"rtmp", "rtmps", "rtmpt", "rtmpe"}
     network = ["-rw_timeout", str(int(settings.network_timeout * 1_000_000))] if is_network else []
@@ -296,7 +282,7 @@ def build_ffmpeg_command(
         "-map",
         "[aout]",
         "-shortest",
-        *_encoder_args(stream_url, output_format, settings, intermediate=is_local_rtmp(stream_url)),
+        *_encoder_args(stream_url, output_format, settings),
         *(["-t", f"{duration:g}"] if duration else []),
         "-f",
         output_format,
@@ -311,10 +297,24 @@ SWITCH_AUDIO_RATE = 48000
 SWITCH_AUDIO_CHANNELS = 2
 
 
-def build_offline_clip_command(background: Path, output: Path, fps: float, size: str, seconds: float = 10.0) -> List[str]:
+def normalize_video_filter(settings) -> str:
+    """Any picture to the outgoing stream's size (letterboxed), frame rate and pixel format."""
+    width, height = settings.video_size.split("x")
+    return (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+        f"fps={settings.video_fps:g},format=yuv420p"
+    )
+
+
+# Any sound to the outgoing stream's rate and layout; fills holes a stalled source leaves.
+NORMALIZE_AUDIO_FILTER = f"aresample={SWITCH_AUDIO_RATE}:async=1000,aformat=channel_layouts=stereo"
+
+
+def build_offline_clip_command(background: Path, output: Path, settings, seconds: float = 10.0) -> List[str]:
     """Clip MediaMTX loops on the live path while no source is relayed: the radio background, silent.
 
-    At `size` (the radio's video_size), so a cut between the radio and the clip keeps one resolution.
+    Encoded exactly like the radio (_encoder_args), so the switcher copies it like any source.
     """
     return [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
@@ -322,32 +322,31 @@ def build_offline_clip_command(background: Path, output: Path, fps: float, size:
         "-f", "lavfi", "-i", f"anullsrc=r={SWITCH_AUDIO_RATE}:cl=stereo",
         "-t", f"{seconds:g}",
         "-map", "0:v:0", "-map", "1:a:0",
-        "-vf", f"scale={size.replace('x', ':')}",
-        "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p", "-g", f"{2 * fps:g}",
-        "-c:a", "aac", "-ar", str(SWITCH_AUDIO_RATE), "-ac", str(SWITCH_AUDIO_CHANNELS),
+        "-vf", normalize_video_filter(settings),
+        *_encoder_args(str(output), "mp4", settings),
         "-movflags", "+faststart",
         str(output),
     ]
 
 
-def build_relay_reader_command(source_url: str, timeout: float, copy_audio: bool = False) -> List[str]:
-    """First half of a relay: a source path as FLV on stdout, audio brought to the live path's format.
+def build_relay_reader_command(source_url: str, timeout: float, settings=None) -> List[str]:
+    """First half of a relay: a source path as FLV on stdout, in the outgoing stream's format.
 
-    `copy_audio`: the source already sends AAC at the live path's rate and
-    layout (the radio does), so skip the re-encode.
+    The radio already encodes the outgoing stream (`settings` None): copied.
+    Any other source (OBS: its own size, frame rate, codec settings, 44.1 kHz
+    or mono sound) is encoded like the radio, so the switcher can copy it too.
     """
-    if copy_audio:
-        audio = ["-c:a", "copy"]
+    if settings is None:
+        codecs = ["-c", "copy"]
     else:
-        # OBS may send 44.1 kHz or mono; the live path would refuse that.
-        audio = ["-c:a", "aac", "-b:a", "320k", "-ar", str(SWITCH_AUDIO_RATE), "-ac", str(SWITCH_AUDIO_CHANNELS)]
+        codecs = ["-vf", normalize_video_filter(settings), "-af", NORMALIZE_AUDIO_FILTER,
+                  *_encoder_args("pipe:1", "flv", settings)]
     return [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning",
         "-rw_timeout", str(int(timeout * 1_000_000)),
         "-i", source_url,
         "-map", "0:v:0", "-map", "0:a:0",
-        "-c:v", "copy",
-        *audio,
+        *codecs,
         "-flush_packets", "1",
         "-flvflags", "no_duration_filesize",  # a pipe cannot be rewound to fix up the header
         "-f", "flv", "pipe:1",
@@ -405,46 +404,23 @@ def build_forward_command(source_url: str, target_url: str, timeout: float) -> L
 
 
 def build_output_command(stream_url: str, output_format: str, settings) -> List[str]:
-    """Long-running encoder from the switcher's live path (re-timed FLV on stdin) to the final destination.
+    """Copy of the switcher's live path (re-timed FLV on stdin) to the final destination: no encoding.
 
-    Sources differ in size, frame rate and timestamps, and change mid-stream;
-    everything is normalized here so the destination sees one steady stream.
+    Every source reaching the live path is already in the outgoing format
+    (see _encoder_args), and livestream.flv.retime keeps the timestamps
+    continuous across switches.
     """
-    width, height = settings.video_size.split("x")
-    video = (
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
-        f"fps={settings.video_fps:g},format=yuv420p"
-    )
-    # Fill audio where a stalled source leaves a hole.
-    audio = f"aresample={SWITCH_AUDIO_RATE}:async=1000,aformat=channel_layouts=stereo"
+    is_rtmp = stream_url.split(":", 1)[0].lower() in {"rtmp", "rtmps", "rtmpt", "rtmpe"}
+    network = ["-rw_timeout", str(int(settings.network_timeout * 1_000_000))] if is_rtmp else []
     return [
-        "ffmpeg",
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "warning",
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning",
         # Machine-readable progress on stdout, read by the stall watchdog.
-        "-progress",
-        "pipe:1",
-        "-stats_period",
-        "1",
-        "-f",
-        "flv",
-        "-i",
-        "pipe:0",
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0",
-        # Separate graphs: a source with another resolution rebuilds the video
-        # graph, and must not restart (and rewind) the audio one.
-        "-vf",
-        video,
-        "-af",
-        audio,
-        *_encoder_args(stream_url, output_format, settings),
-        "-f",
-        output_format,
+        "-progress", "pipe:1", "-stats_period", "1",
+        "-f", "flv", "-i", "pipe:0",
+        "-map", "0:v:0", "-map", "0:a:0",
+        "-c", "copy",
+        *(["-flvflags", "no_duration_filesize"] if output_format == "flv" else []),
+        *network,
+        "-f", output_format,
         stream_url,
     ]

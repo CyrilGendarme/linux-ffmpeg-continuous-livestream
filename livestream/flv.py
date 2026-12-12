@@ -62,12 +62,25 @@ def from_keyframe(source: BinaryIO, sink: BinaryIO) -> None:
         sink.flush()
 
 
-def retime(source: BinaryIO, sink: BinaryIO, log: Callable[[str, str], None]) -> None:
-    """Copy FLV tags from `source` to `sink` with corrected timestamps, until either side closes."""
+def _is_codec_header(kind: int, body: bytes) -> bool:
+    """AVC sequence header or AAC AudioSpecificConfig (needed before any frame)."""
+    return len(body) > 5 and body[1] == 0 and (kind == VIDEO or (kind == AUDIO and body[0] >> 4 == 10))
+
+
+def _is_keyframe(kind: int, body: bytes) -> bool:
+    return kind == VIDEO and len(body) > 1 and (body[0] >> 4) & 0x7 == 1 and not _is_codec_header(kind, body)
+
+
+def retime(source: BinaryIO, sink: BinaryIO, log: Callable[[str, str], None], wait_keyframe: bool = False) -> None:
+    """Copy FLV tags from `source` to `sink` with corrected timestamps, until either side closes.
+
+    `wait_keyframe`: drop audio and video frames before the first video keyframe (codec headers and metadata kept).
+    """
     sink.write(read_exact(source, FLV_HEADER_SIZE))
     start = time.monotonic()
     offset = None
     last_out: Dict[int, int] = {}  # per tag type
+    started = not wait_keyframe
     while True:
         waiting = time.monotonic()
         header, body = read_tag(source)
@@ -75,6 +88,11 @@ def retime(source: BinaryIO, sink: BinaryIO, log: Callable[[str, str], None]) ->
         if waited > INPUT_GAP_SECONDS:
             log("input-gap", f"no data from the live path for {waited:.1f}s (the relayed source stalled)")
         kind = header[0] & 0x1F
+        if not started:
+            if _is_keyframe(kind, body):
+                started = True
+            elif kind != SCRIPT and not _is_codec_header(kind, body):
+                continue
         timestamp = int.from_bytes(header[4:7], "big") | header[7] << 24
 
         previous = last_out.get(kind)

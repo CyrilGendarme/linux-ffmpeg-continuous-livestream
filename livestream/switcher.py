@@ -1,21 +1,29 @@
 """Source switcher: OBS replaces the radio on the outgoing stream whenever it streams.
 
-    OBS   --> MediaMTX /laptop --+
-                                 +-- relay --> /live --> output encoder --> Restream
-    radio --> MediaMTX /radio  --+
+    OBS   --> MediaMTX /laptop --+-- relay (encodes) --+
+                                                       +--> /live --> output (copy) --> Restream
+    radio --> MediaMTX /radio  --+-- relay (copy) -----+
 
-MediaMTX keeps /live "always available": its only reader, the output
-encoder, stays connected while the relay feeding it is swapped (and gets an
-offline clip if nothing is relayed), so the connection to the destination
-never drops. Starting or stopping the stream in OBS is all it takes.
+The video is encoded once: the radio already encodes the outgoing stream
+(destination bitrate, keyframes; livestream.ffmpeg._encoder_args), and the
+output copies /live to the destination without re-encoding. OBS, with its
+own size, frame rate and settings, is encoded the same way by its relay
+while it is on air; the offline clip is encoded the same way when built.
+Every source thus carries identical H.264/AAC parameters, and cuts happen on
+keyframes (livestream.flv.from_keyframe), so one stream reaches the destination.
 
-With several destinations (`output_url` is a list), the stream is still
-encoded once, onto the MediaMTX path /out, and one copy per destination
-sends it on; each copy restarts on its own, so one destination failing or
-refusing the stream never touches the others:
+MediaMTX keeps /live "always available": its only reader, the output, stays
+connected while the relay feeding it is swapped (and gets the offline clip
+if nothing is relayed), so the connection to the destination never drops.
+Starting or stopping the stream in OBS is all it takes.
 
-    /live --> output encoder --> /out --+-- copy --> destination 1
-                                        +-- copy --> destination 2
+With several destinations (`output_url` is a list), the output goes to the
+MediaMTX path /out, and one copy per destination sends it on; each copy
+restarts on its own, so one destination failing or refusing the stream
+never touches the others:
+
+    /live --> output --> /out --+-- copy --> destination 1
+                                +-- copy --> destination 2
 
     python3 -m livestream.switcher --config config.json
     python3 -m livestream.switcher --config config.json --prepare-offline-clip
@@ -35,7 +43,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .config import output_targets, parse_args
 from .ffmpeg import (
@@ -51,7 +59,7 @@ from . import health
 from .flv import from_keyframe, retime
 from .health import warning
 from .instance import LIVE_PATH, OBS_PATH, OUT_PATH, RADIO_PATH, Instance
-from .runner import STARTUP_GRACE_SECONDS, ProgressWatchdog, ensure_dependencies, exit_hint, prepare_background
+from .runner import FREEZE_WARN_SECONDS, STARTUP_GRACE_SECONDS, ensure_dependencies, exit_hint, prepare_background
 
 POLL_SECONDS = 0.5
 HANDOVER_SECONDS = 5.0  # the previous relay keeps publishing until the new one has run this long
@@ -61,6 +69,7 @@ FORWARD_MAX_BACKOFF_SECONDS = 60.0  # a destination that keeps failing is retrie
 FORWARD_STABLE_SECONDS = 60.0  # a copy that ran this long starts its back-off over
 SWITCH_SETTLE_SECONDS = 10.0  # timestamp jumps and gaps this soon after a source change are expected
 NAMES = {OBS_PATH: "OBS", RADIO_PATH: "radio", None: "offline clip"}
+LIVE_READER_EXTRA_SECONDS = 10.0  # see Output.check
 
 
 def announce(msg: str) -> None:
@@ -77,12 +86,15 @@ def prepare_offline_clip(args) -> Path:
     clip = instance.offline_clip
     background = prepare_background(args)
     stamp = clip.with_name(clip.name + ".source")
-    source = f"{background.name}|{args.video_size}"
+    # Rebuilt when anything that shapes the encoding changes: it must match the radio's stream.
+    source = "|".join(str(value) for value in (
+        background.name, args.video_size, args.video_fps, args.video_bitrate, args.video_bufsize, args.video_preset,
+        args.rc_lookahead, args.keyframe_seconds, args.audio_bitrate, "encoding-v2"))
     if clip.exists() and stamp.exists() and stamp.read_text(encoding="utf-8") == source:
         return clip
     announce(f"Building offline clip {clip}")
     partial = clip.with_suffix(".partial.mp4")
-    subprocess.run(build_offline_clip_command(background, partial, args.video_fps, args.video_size), check=True)
+    subprocess.run(build_offline_clip_command(background, partial, args), check=True)
     partial.replace(clip)
     stamp.write_text(source, encoding="utf-8")
     return clip
@@ -160,11 +172,13 @@ class Relay:
     a keyframe has come through, so the cut never shows a frozen picture.
     """
 
-    def __init__(self, source: str, timeout: float, instance: Instance) -> None:
+    def __init__(self, source: str, timeout: float, instance: Instance, settings) -> None:
         self.source = source
         self.started = time.monotonic()
         self.reader = subprocess.Popen(
-            build_relay_reader_command(instance.rtmp_url(source), timeout, copy_audio=source == RADIO_PATH),
+            # The radio is already in the outgoing format; anything else is encoded to it.
+            build_relay_reader_command(instance.rtmp_url(source), timeout,
+                                       None if source == RADIO_PATH else settings),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
         )
@@ -210,10 +224,10 @@ class Relay:
                     process.wait(timeout=5)
 
 
-class OutputEncoder:
+class Output:
     """The single, permanent connection to the destination (or to /out, with several).
 
-    /live --reader (FLV remux)--> flv_retime --> encoder --> destination
+    /live --reader (FLV remux)--> flv.retime --> copy (no encoding) --> destination
     """
 
     def __init__(self, args, url: str, instance: Instance) -> None:
@@ -222,7 +236,7 @@ class OutputEncoder:
         self.instance = instance
         self.reader: Optional[subprocess.Popen] = None
         self.process: Optional[subprocess.Popen] = None
-        self.watchdog: Optional[ProgressWatchdog] = None
+        self.watchdog: Optional[CopyWatchdog] = None
         self.retry_at = 0.0
         self.on_air: Optional[str] = None  # kept up to date by run(), for incident reports
         self.switched_at = 0.0
@@ -237,7 +251,7 @@ class OutputEncoder:
     def check(self, now: float) -> None:
         if self.process is not None:
             if self.process.poll() is not None or self.reader.poll() is not None:
-                self.incident("restart", f"output encoder/reader exited ({self.process.poll()}/{self.reader.poll()})"
+                self.incident("restart", f"output copy/reader exited ({self.process.poll()}/{self.reader.poll()})"
                               f"{exit_hint(self.process.poll(), self.watchdog)}; restarting in "
                               f"{self.args.restart_delay}s, viewers skip ahead by the time this takes")
             else:
@@ -246,17 +260,21 @@ class OutputEncoder:
                 limit = self.args.stall_timeout + (0 if self.watchdog.started else STARTUP_GRACE_SECONDS)
                 if self.watchdog.seconds_since_progress() <= limit:
                     return
-                self.incident("restart", f"no output frame for {self.watchdog.seconds_since_progress():.0f}s "
-                              "(upload to the destination blocked, or CPU starved); restarting the output encoder, "
-                              "viewers skip ahead by the time this takes")
+                self.incident("restart", f"nothing sent for {self.watchdog.seconds_since_progress():.0f}s "
+                              "(upload to the destination blocked, or nothing on the live path); restarting the "
+                              "output, viewers skip ahead by the time this takes")
             self.stop()
             self.process = None
             self.retry_at = now + float(self.args.restart_delay)
         if now >= self.retry_at:
             url = self.url
-            announce(f"Starting output encoder -> {describe_target(url)}")
+            announce(f"Starting output (copy, no encoding) -> {describe_target(url)}")
             self.reader = subprocess.Popen(
-                build_live_reader_command(self.instance.rtmp_url(LIVE_PATH), self.args.network_timeout),
+                # Waits longer than MediaMTX does (readTimeout 10s) before giving up: a source that
+                # stalls is dropped by MediaMTX, /live goes on with the offline clip, and the
+                # output keeps its connection instead of restarting with it.
+                build_live_reader_command(self.instance.rtmp_url(LIVE_PATH),
+                                          float(self.args.network_timeout) + LIVE_READER_EXTRA_SECONDS),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
             )
@@ -264,14 +282,15 @@ class OutputEncoder:
                 build_output_command(url, output_format_for(url), self.args), stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE
             )
-            self.watchdog = ProgressWatchdog(self.process, self.args.video_fps)
+            self.watchdog = CopyWatchdog(self.process)
             threading.Thread(
                 target=self._pump, args=(self.reader, self.process), name="retime", daemon=True
             ).start()
 
     def _pump(self, reader: subprocess.Popen, encoder: subprocess.Popen) -> None:
         try:
-            retime(reader.stdout, encoder.stdin, self.incident)
+            # From a keyframe: the destination's first picture must be decodable (nothing is re-encoded).
+            retime(reader.stdout, encoder.stdin, self.incident, wait_keyframe=True)
         except (EOFError, BrokenPipeError, ValueError, OSError):
             pass  # one side went away; check() restarts both
         finally:
@@ -299,6 +318,7 @@ class CopyWatchdog:
     def __init__(self, process: subprocess.Popen) -> None:
         self.out_us: Optional[int] = None
         self.last_change = time.monotonic()
+        self._frozen_since: Optional[float] = None
         threading.Thread(target=self._read, args=(process,), name="forward-progress", daemon=True).start()
 
     def _read(self, process: subprocess.Popen) -> None:
@@ -318,6 +338,19 @@ class CopyWatchdog:
 
     def seconds_since_progress(self) -> float:
         return time.monotonic() - self.last_change
+
+    def incidents(self) -> List[Tuple[str, str]]:
+        """("freeze", ...) when nothing has been sent for FREEZE_WARN_SECONDS, ("freeze-end", ...) once it flows again."""
+        if not self.started:
+            return []
+        stalled = self.seconds_since_progress()
+        if self._frozen_since is None and stalled > FREEZE_WARN_SECONDS:
+            self._frozen_since = self.last_change
+            return [("freeze", f"nothing sent for {stalled:.1f}s")]
+        if self._frozen_since is not None and stalled <= FREEZE_WARN_SECONDS:
+            frozen, self._frozen_since = self.last_change - self._frozen_since, None
+            return [("freeze-end", f"sending again after a {frozen:.1f}s freeze")]
+        return []
 
 
 class Forwarder:
@@ -348,8 +381,8 @@ class Forwarder:
             self.stop()
             self.process = None
             if not source_ready:
-                # The single encode stopped (output encoder restart): not this destination's fault.
-                self.log(f"{self.name}: {reason}; resumes with the output encoder")
+                # The output stopped (restart): not this destination's fault.
+                self.log(f"{self.name}: {reason}; resumes with the output")
                 self.retry_at = now
             else:
                 if now - self.started_at >= FORWARD_STABLE_SECONDS:
@@ -385,10 +418,10 @@ def run(args) -> None:
     obs = ObsMonitor(args.takeover_delay, args.release_timeout)
     forwarders: List[Forwarder] = []
     if len(targets) == 1:
-        output = OutputEncoder(args, targets[0], instance)
+        output = Output(args, targets[0], instance)
     else:
-        # Encode once onto /out; one copy per destination.
-        output = OutputEncoder(args, instance.rtmp_url(OUT_PATH), instance)
+        # One output onto /out; one copy per destination.
+        output = Output(args, instance.rtmp_url(OUT_PATH), instance)
         forwarders = [Forwarder(number, url, args, instance) for number, url in enumerate(targets, 1)]
     relay: Optional[Relay] = None
     retiring: List[Relay] = []
@@ -441,7 +474,7 @@ def run(args) -> None:
                     announce(message)
                 if relay is not None:
                     retiring.append(relay)  # the new relay replaces it on /live as soon as it publishes
-                relay = Relay(wanted, args.network_timeout, instance) if wanted else None
+                relay = Relay(wanted, args.network_timeout, instance, args) if wanted else None
                 on_air = wanted
                 output.on_air, output.switched_at = wanted, now
 

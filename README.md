@@ -174,8 +174,7 @@ The videos are shuffled and each one plays once per round. After a restart it ca
 playing. Any size, frame rate or format FFmpeg can read works; everything goes out at the stream's `video_size` and
 `video_fps` (black bars where the shape differs). A file that cannot be played is skipped (`WARNING playlist-skip`).
 
-> CPU: the video is encoded once (no overlay, no second encode), so a playlist costs roughly half of the radio or
-> less. The file being read is decoded and resized too: smaller files, or a smaller `video_size`, cost less.
+> CPU: the video is encoded once, with no overlay to draw, so a playlist costs less than the radio. The file being read is decoded and resized too: smaller files, or a smaller `video_size`, cost less.
 > In the config this is `"mode": "playlist"` with `"video_dir"` (or the bucket settings and `r2_prefix`).
 
 ## Manage streams and destinations from the terminal
@@ -207,6 +206,10 @@ After changing the destinations of a running stream, restart it. Each save keeps
 
 ## Lighter on CPU
 
+- The video is encoded once. The radio encodes the outgoing stream itself (`video_bitrate`, `video_preset`,
+  keyframes), and the switcher copies it to Restream without re-encoding. OBS, while it is on air, is encoded by the
+  switcher to the same format (size, frame rate, codec settings); so is the offline clip. Changing a video setting
+  needs a restart of the whole pipeline (`./radiofull-headless.sh restart`), so the offline clip is rebuilt to match.
 - `overlay_fps` (e.g. 15): the text overlays are piped at this rate (~4 MB per frame) and FFmpeg repeats each frame
   until the next one; the typing animations look the same.
 - Background frames go from their decoder to the encoder inside the kernel (`os.splice`), not through Python.
@@ -243,8 +246,8 @@ grep -h WARNING logs/radio.log logs/switcher.log | sort -k3,4     # both logs, i
 | `radio-freeze` / `radio-freeze-end` | The radio produced no frame for 2 s; the second line gives the freeze's total length. |
 | `radio-slow` / `radio-slow-end` | The radio ran below 95% of real time over 10 s (CPU too slow): the stream falls behind and will stutter. |
 | `radio-lost` | The switcher went to the offline clip because the radio stopped publishing: see the radio log at that time. |
-| `output-freeze` / `-freeze-end`, `output-slow` / `-slow-end` | The same for the switcher's encoder towards Restream. |
-| `output-restart` | The switcher's encoder was restarted: viewers skip ahead by the time this took. |
+| `output-freeze` / `-freeze-end` | The switcher sent nothing towards Restream for over 2 s (upload blocked, or the source stalled). |
+| `output-restart` | The switcher's output to Restream was restarted: viewers skip ahead by the time this took. |
 | `input-gap` | No data reached the switcher's encoder for over 2 s: the relayed source stalled. |
 | `input-jump` | Part of the source never reached the switcher's encoder (dropped upstream): viewers skip ahead by that much. |
 | `relay-exit` | The relay of the radio or OBS to the live path exited and is restarted. |
