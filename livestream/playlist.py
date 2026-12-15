@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
 
 from . import health
-from .config import output_targets, parse_args
+from .config import output_targets, parse_args, uses_bucket
 from .constants import SUPPORTED_VIDEO_EXTENSIONS
 from .ffmpeg import _encoder_args, output_format_for
 from .health import warning
@@ -465,7 +465,7 @@ class Player:
 
 def video_source(args) -> Tuple[Iterator[Path], object, Optional[Path]]:
     """(video iterator, wait_ready, folder that a resumed file must be in, or None for a bucket)."""
-    if args.r2_bucket:
+    if uses_bucket(args):
         from .r2 import preloader_from_args
 
         preloader = preloader_from_args(args, announce)

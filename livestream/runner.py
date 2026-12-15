@@ -18,7 +18,7 @@ from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from .audio_feed import AudioFeeder
 from . import health
-from .config import LIVE_OPTIONS, OPTIONS_BY_NAME, background_sources, load_config_file, menu_lines, option_value, parse_args
+from .config import LIVE_OPTIONS, OPTIONS_BY_NAME, background_sources, load_config_file, menu_lines, option_value, parse_args, uses_bucket
 from .ffmpeg import (
     PCM_SAMPLE_RATE,
     build_background_command,
@@ -889,7 +889,7 @@ def main() -> int:
                 normalizer.prioritize(track)
             overlay.upcoming(track)
 
-        if args.r2_bucket:
+        if uses_bucket(args):
             # Remote library: only the previous/current/next files are on disk, so
             # there is no whole-library loudness scan; each track is measured
             # (and its metadata read) once its download has completed.

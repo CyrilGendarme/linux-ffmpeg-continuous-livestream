@@ -52,6 +52,7 @@ class Option:
 
 
 MODES = ("radio", "playlist")
+MEDIA_SOURCES = ("local", "r2")
 
 OPTIONS: List[Option] = [
     # -- Stream ---------------------------------------------------------------
@@ -59,11 +60,15 @@ OPTIONS: List[Option] = [
            "radio: music tracks over looping background videos, with the overlay. playlist: video files played "
            "one after the other, as they are (no overlay), from video_dir or the bucket.",
            choices=MODES, profile_override=False),
+    Option("media_source", str, None, "Stream", "Tracks from",
+           "local: the tracks (or a playlist's videos) come from music_dir (video_dir). r2: from the bucket "
+           "(Bucket storage settings below). Empty: the bucket when r2_bucket is set, else the local folder.",
+           nullable=True, choices=MEDIA_SOURCES, profile_override=False),
     Option("video_dir", str, None, "Stream", "Video folder",
            "playlist mode: folder scanned (recursively) for video files, played shuffled, each once per pass. "
-           "Not used when a bucket is set.", path="dir", profile_override=False),
+           "Used when media_source is local.", path="dir", profile_override=False),
     Option("music_dir", str, None, "Stream", "Music folder",
-           "Folder scanned (recursively) for audio tracks. Not used when an R2 bucket is set.",
+           "Folder scanned (recursively) for audio tracks. Used when media_source is local.",
            path="dir", profile_override=False),
     Option("background_videos", str, None, "Stream", "Background videos",
            "Looping MP4/WEBM videos shown behind the overlay, as a comma-separated list (or a JSON list). All are "
@@ -146,9 +151,9 @@ OPTIONS: List[Option] = [
            profile_override=False),
     # -- Bucket storage: Cloudflare R2, or any S3 service (tracks stored in a bucket instead of music_dir)
     Option("r2_bucket", str, None, "Bucket storage", "Bucket",
-           "When set, tracks come from this bucket (Cloudflare R2, or any S3 service with an endpoint below) "
-           "instead of the music folder. The bucket is listed at startup and each next track is fully "
-           "downloaded while the current one plays.",
+           "The bucket the tracks come from when media_source is r2 (Cloudflare R2, or any S3 service with an "
+           "endpoint below). It is listed at startup and each next track is fully downloaded while the current "
+           "one plays.",
            nullable=True, profile_override=False),
     Option("r2_prefix", str, None, "Bucket storage", "Folder (prefix)", "Only use objects under this folder, e.g. music/ (or videos/ for a playlist).",
            nullable=True, profile_override=False),
@@ -216,6 +221,18 @@ def output_targets(settings: Any) -> List[str]:
         if url not in targets:
             targets.append(url)
     return targets
+
+
+def uses_bucket(settings: Any) -> bool:
+    """Whether tracks (a playlist's videos) come from the bucket: media_source, else whether r2_bucket is set.
+
+    `settings` is parsed arguments or a config dict.
+    """
+    get = settings.get if isinstance(settings, dict) else (lambda name: getattr(settings, name, None))
+    source = (get("media_source") or "").strip().lower()
+    if source:
+        return source == "r2"
+    return bool(get("r2_bucket"))
 
 
 def background_sources(settings: Any) -> List[str]:
@@ -330,16 +347,21 @@ def validate_config(data: Any, check_paths: bool = True, base_dir: Optional[Path
             clean[option.name] = value
 
     playlist = clean.get("mode") == "playlist"
+    bucket = uses_bucket(clean)
+    folder = "video_dir" if playlist else "music_dir"
+    if not bucket and folder not in errors and not clean.get(folder):
+        errors[folder] = ("is required in playlist mode" if playlist else "is required") + \
+            (" (media_source is local)" if clean.get("media_source") else " (or set media_source to r2)")
     if playlist:
-        if "video_dir" not in errors and not clean.get("video_dir") and not clean.get("r2_bucket"):
-            errors["video_dir"] = "is required in playlist mode (unless a bucket is set)"
         if not clean.get("output_url") and "output_url" not in errors:
             errors["output_url"] = "is required in playlist mode (where the videos are sent)"
         errors.pop("rtmp_url", None)  # the radio's local hop: not used by a playlist
-    elif "music_dir" not in errors and not clean.get("music_dir") and not clean.get("r2_bucket"):
-        errors["music_dir"] = "is required (unless a bucket is set)"
-    if clean.get("r2_bucket") and not clean.get("r2_endpoint") and not clean.get("r2_account_id"):
-        errors["r2_account_id"] = "is required for Cloudflare R2 (or set an S3 endpoint)"
+    if bucket:
+        for name in ("r2_bucket", "r2_access_key_id", "r2_secret_access_key"):
+            if not clean.get(name) and name not in errors:
+                errors[name] = "is required when media_source is r2"
+        if not clean.get("r2_endpoint") and not clean.get("r2_account_id"):
+            errors["r2_account_id"] = "is required for Cloudflare R2 (or set an S3 endpoint)"
 
     if clean.get("mediamtx_port_offset") and not clean.get("instance"):
         errors["mediamtx_port_offset"] = "only applies to a named instance (set instance)"
@@ -490,14 +512,17 @@ def parse_args(argv=None) -> argparse.Namespace:
         if option.required and getattr(args, option.name) in (None, "")
         and not (playlist and option.name == "rtmp_url")
     ]
+    bucket = uses_bucket(args)
+    if bucket and not args.r2_bucket:
+        missing.insert(0, "--r2-bucket (media_source is r2)")
     if playlist:
-        if not args.video_dir and not args.r2_bucket:
-            missing.insert(0, "--video-dir (or --r2-bucket)")
+        if not bucket and not args.video_dir:
+            missing.insert(0, "--video-dir (or --media-source r2)")
         if not output_targets(args):
             missing.append("--output-url")
     else:
-        if not args.music_dir and not args.r2_bucket:
-            missing.insert(0, "--music-dir (or --r2-bucket)")
+        if not bucket and not args.music_dir:
+            missing.insert(0, "--music-dir (or --media-source r2)")
         if not background_sources(args):
             missing.append("--background-videos (or --background-video)")
     if missing:

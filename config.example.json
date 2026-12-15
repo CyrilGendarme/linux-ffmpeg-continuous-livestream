@@ -1,4 +1,5 @@
 {
+  "media_source": "local",
   "music_dir": "/home/radio/music/",
   "background_videos": ["submodules/obscustomsetup/assets/stream loop 1.mp4", "submodules/obscustomsetup/assets/stream loop 2.mp4"],
   "rtmp_url": "rtmp://127.0.0.1:1935/radio",

@@ -28,7 +28,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .config import _INSTANCE_NAME, _STREAM_URL, parse_list, validate_config
+from .config import _INSTANCE_NAME, _STREAM_URL, parse_list, uses_bucket, validate_config
 from .constants import REPO_ROOT
 from .instance import RTMP_PORT
 
@@ -170,17 +170,18 @@ def cmd_list() -> None:
     if not names:
         print("No stream yet: copy config.example.json to config.json (or: new main).")
         return
-    print(f"{'STREAM':<12} {'TYPE':<9} {'FILE':<22} {'RTMP PORT':<10} {'STATE':<9} DESTINATIONS")
+    print(f"{'STREAM':<12} {'TYPE':<9} {'SOURCE':<7} {'FILE':<22} {'RTMP PORT':<10} {'STATE':<9} DESTINATIONS")
     for name in names:
         try:
             data = load(name)
         except UserError as exc:
-            print(f"{name:<12} {'?':<9} {config_path(name).name:<22} {'?':<10} {'?':<9} {exc}")
+            print(f"{name:<12} {'?':<9} {'?':<7} {config_path(name).name:<22} {'?':<10} {'?':<9} {exc}")
             continue
         targets = destinations(data)
         summary = ", ".join(platform_of(url) for url in targets) or "none"
         state = "running" if is_running(name) else "stopped"
-        print(f"{name:<12} {data.get('mode') or 'radio':<9} {config_path(name).name:<22} "
+        source = "r2" if uses_bucket(data) else "local"
+        print(f"{name:<12} {data.get('mode') or 'radio':<9} {source:<7} {config_path(name).name:<22} "
               f"{RTMP_PORT + offset_of(data):<10} {state:<9} "
               f"{len(targets)}: {summary}")
 
@@ -270,19 +271,20 @@ def cmd_new(name: str, source: str = MAIN, offset: Optional[int] = None, playlis
                 raise UserError(f"{source} has no bucket settings to copy: use a folder, or copy from a stream "
                                 "that uses the bucket (--from NAME)")
             data["r2_prefix"] = playlist[len("bucket:"):]
+            data["media_source"] = "r2"
         else:
             folder = Path(playlist).expanduser()
             if not folder.is_dir():
                 raise UserError(f"Folder not found: {folder}")
-            for key in ("r2_bucket", "r2_prefix"):
-                data.pop(key, None)
+            data.pop("r2_prefix", None)  # the source's music folder in the bucket
+            data["media_source"] = "local"
             data["video_dir"] = str(folder.resolve())
     save(name, data)
     kind = "playlist stream" if playlist else "stream"
     print(f"Created {kind} {name} ({config_path(name).name}) from {source}'s settings: "
           f"RTMP port {RTMP_PORT + data['mediamtx_port_offset']}, no destination yet.")
     if playlist:
-        where = data.get("video_dir") or f"bucket folder {data.get('r2_prefix') or '/'}"
+        where = data["video_dir"] if data["media_source"] == "local" else f"bucket folder {data.get('r2_prefix') or '/'}"
         print(f"It plays the videos of {where}, shuffled, one after the other.")
     else:
         print("It plays the same music and videos as the stream it was copied from until you change them.")

@@ -25,6 +25,7 @@ Copy `config.example.json` to `config.json` and set at least:
 
 ```json
 {
+  "media_source": "local",
   "music_dir": "/home/user/radio_music/",
   "background_videos": "videos/loop 1.mp4, videos/loop 2.mp4",
   "rtmp_url": "rtmp://127.0.0.1:1935/radio",
@@ -32,11 +33,15 @@ Copy `config.example.json` to `config.json` and set at least:
 }
 ```
 
+`media_source` says where the tracks come from: `"local"` (the `music_dir` folder) or `"r2"` (a bucket, see
+[Tracks in a bucket](#tracks-in-a-bucket-cloudflare-r2-or-s3)). Switching is a one-word change and a radio restart;
+the other side's settings can stay in the file. Left out, the bucket is used when `r2_bucket` is set.
+
 `background_videos` is a comma-separated list (or a JSON list). The videos are prepared once at startup; on each track change the picture fades to black and the next video fades in. A single `background_video` also works.
 
 ## Tracks in a bucket (Cloudflare R2 or S3)
 
-Instead of `music_dir`, the tracks can live in a bucket. The radio lists it at startup (and saves the list, so it
+With `"media_source": "r2"`, the tracks come from a bucket instead of `music_dir`. The radio lists it at startup (and saves the list, so it
 can restart without network), downloads each next track in full while the current one plays, and keeps only the
 previous, current and next tracks on disk. Install the dependency first: `pip install -r requirements.txt` (boto3).
 
@@ -45,6 +50,7 @@ previous, current and next tracks on disk. Install the dependency first: `pip in
 
    ```json
    {
+     "media_source": "r2",
      "r2_bucket": "radio",
      "r2_prefix": "music/",
      "r2_account_id": "your Cloudflare account ID (R2 only)",
@@ -66,8 +72,8 @@ previous, current and next tracks on disk. Install the dependency first: `pip in
    python3 r2_push.py --dry-run     # lists the bucket and what would be uploaded: also checks the keys
    python3 r2_push.py
    ```
-4. Restart the radio: its log shows `Bucket: N track(s) in bucket …`. Once `r2_bucket` is set, `music_dir` is not
-   used for playback.
+4. Restart the radio: its log shows `Bucket: N track(s) in bucket …`. `music_dir` stays in the config (`r2_push.py`
+   uploads from it) but is not played; set `"media_source": "local"` to play it again.
 
 Cost guard: every request is counted per month in the cache folder, and the radio stops calling the bucket at 90%
 of R2's free tier (900k list and 9M download requests); one download per track, none when it is still on disk.
@@ -175,7 +181,8 @@ playing. Any size, frame rate or format FFmpeg can read works; everything goes o
 `video_fps` (black bars where the shape differs). A file that cannot be played is skipped (`WARNING playlist-skip`).
 
 > CPU: the video is encoded once, with no overlay to draw, so a playlist costs less than the radio. The file being read is decoded and resized too: smaller files, or a smaller `video_size`, cost less.
-> In the config this is `"mode": "playlist"` with `"video_dir"` (or the bucket settings and `r2_prefix`).
+> In the config this is `"mode": "playlist"` with `"media_source": "local"` and `"video_dir"` (or `"r2"`, the bucket
+> settings and `r2_prefix`).
 
 ## Manage streams and destinations from the terminal
 

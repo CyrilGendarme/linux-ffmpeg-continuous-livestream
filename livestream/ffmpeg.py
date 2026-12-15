@@ -139,7 +139,7 @@ def _encoder_args(stream_url: str, output_format: str, settings) -> List[str]:
     # Display tags set explicitly: otherwise each source signals what its input carried
     # (the offline clip BT.709 from its video file, OBS square pixels from scaling).
     # BT.709 is what players assume for HD anyway.
-    x264_params = ["repeat-headers=1", "sar=1/1", "colorprim=bt709", "transfer=bt709", "colormatrix=bt709", "range=tv"]
+    x264_params = ["repeat-headers=1", "sar=1/1", "colorprim=bt709", "transfer=bt709", "colormatrix=bt709"]
     if settings.rc_lookahead is not None:
         x264_params.append(f"rc-lookahead={settings.rc_lookahead}")
     # Constant bitrate: ingest servers expect a steady rate.
