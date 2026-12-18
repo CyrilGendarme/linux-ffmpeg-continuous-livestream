@@ -18,7 +18,7 @@ from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from .audio_feed import AudioFeeder
 from . import health
-from .config import LIVE_OPTIONS, OPTIONS_BY_NAME, background_sources, load_config_file, menu_lines, option_value, parse_args, uses_bucket
+from .config import BACKGROUND_MODES, LIVE_OPTIONS, OPTIONS_BY_NAME, background_sources, load_config_file, menu_lines, option_value, parse_args, uses_bucket
 from .ffmpeg import (
     PCM_SAMPLE_RATE,
     build_background_command,
@@ -295,8 +295,12 @@ def write_all(fd: int, data) -> None:
 class BackgroundFeed:
     """Streams the looping backgrounds as raw frames, one video at a time.
 
-    Every track change fades the current video to black and then the next
-    video of the playlist in (BACKGROUND_FADE_SECONDS each way). The prepared
+    Moving on to the next video of the playlist fades the current one to
+    black and then the next one in (BACKGROUND_FADE_SECONDS each way). When it
+    moves on depends on the mode (background_mode): "per_track" on every track
+    change (each video loops while its track plays), "sequence" at the end of
+    each video, whatever the music does (the fade-out ends on its last frame).
+    The prepared
     loops are cached files, and a decoder for the next video is kept running
     ahead of time, so the cut happens on a ready frame; the encoder and the
     music never stop. The fade works on the raw frames (no re-encode).
@@ -306,8 +310,10 @@ class BackgroundFeed:
     at 720p30 that no longer goes through Python, nor holds its GIL.
     """
 
-    def __init__(self, playlist: Sequence[Path], size: str, fps: float, fade_seconds: float = BACKGROUND_FADE_SECONDS) -> None:
+    def __init__(self, playlist: Sequence[Path], size: str, fps: float, fade_seconds: float = BACKGROUND_FADE_SECONDS,
+                 mode: str = BACKGROUND_MODES[0]) -> None:
         width, height = (int(value) for value in size.split("x"))
+        self.fps = fps
         self.luma_size = width * height
         self.frame_size = self.luma_size * 3 // 2  # yuv420p
         self.fade_frames = max(1, round(fade_seconds * fps))
@@ -315,6 +321,9 @@ class BackgroundFeed:
         steps = range(self.fade_frames + 1)
         self._luma = [bytes(self._level(i, 16, k / self.fade_frames) for i in range(256)) for k in steps]
         self._chroma = [bytes(self._level(i, 128, k / self.fade_frames) for i in range(256)) for k in steps]
+        self.mode = mode
+        self._lengths: Dict[Path, int] = {}  # frames of each video (sequence mode)
+        self._measure(playlist)
         self._playlist = list(playlist)
         self._index = 0
         self._requested = False
@@ -340,8 +349,34 @@ class BackgroundFeed:
 
     def set_playlist(self, playlist: Sequence[Path]) -> None:
         """Replace the playlist: fades to black, then plays its first video."""
+        self._measure(playlist)
         with self._lock:
             self._new_playlist = list(playlist)
+
+    def set_mode(self, mode: str) -> None:
+        """per_track or sequence; applies from the next frame."""
+        self.mode = mode
+
+    def _measure(self, playlist: Sequence[Path]) -> None:
+        for background in playlist:
+            if background not in self._lengths:
+                self._lengths[background] = self._frame_count(background)
+
+    def _frame_count(self, background: Path) -> int:
+        """Frames in one pass of a prepared video; 0 when unknown (it then loops until a track change)."""
+        try:
+            if background.suffix == RAW_BACKGROUND_SUFFIX:
+                return background.stat().st_size // self.frame_size
+            # Prepared at the output frame rate (build_background_command).
+            return int(probe_duration_seconds(ffprobe_json(background), background) * self.fps)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            announce(f"Background {background.name}: length unknown ({exc}); it loops until the next track change")
+            return 0
+
+    def _video_ending(self, played: int) -> bool:
+        """Sequence mode: the current video's fade-out must start now to end on its last frame."""
+        length = self._lengths.get(self.background, 0)
+        return self.mode == "sequence" and length > 0 and played >= length - self.fade_frames
 
     def _start(self, background: Path):
         if background.suffix == RAW_BACKGROUND_SUFFIX:
@@ -410,6 +445,7 @@ class BackgroundFeed:
         phase: Optional[str] = None  # "out" (fading to black), "in" (fading up) or None
         step = 0
         target = 0
+        played = 0  # frames of the current video sent so far
         replacement: Optional[List[Path]] = None  # new playlist, installed once the old video is black
         enlarge_pipe(fd)
         try:
@@ -420,6 +456,8 @@ class BackgroundFeed:
                         with self._lock:
                             new, self._new_playlist = self._new_playlist, None
                             requested, self._requested = self._requested, False
+                        if self.mode == "sequence":
+                            requested = self._video_ending(played)
                         if new is not None:
                             replacement, target, phase, step = new, 0, "out", 0
                         elif requested and len(self._playlist) > 1:
@@ -439,6 +477,7 @@ class BackgroundFeed:
                             write_all(output, frame)
                     if not spliced:
                         raise OSError(f"Background decoder stopped ({self.background})")
+                    played += 1
 
                     if phase is not None:
                         step += 1
@@ -456,6 +495,7 @@ class BackgroundFeed:
                                 self._stop(warm[1] if warm else None)
                                 current, warm = self._start(self._playlist[target]), None
                             self._index = target
+                            played = 0
                             announce(f"Background switched: {self.background.name}")
                             phase = "in"
                         else:
@@ -498,7 +538,8 @@ class LiveConfig:
         self.argv = argv
         self.overlay = overlay
         self.path = Path(argv.config) if argv.config else None
-        self.background = BackgroundFeed(prepare_backgrounds(argv), argv.background_size, argv.video_fps)
+        self.background = BackgroundFeed(prepare_backgrounds(argv), argv.background_size, argv.video_fps,
+                                         mode=argv.background_mode)
         self._sources = tuple(background_sources(argv))
         self._preparing: Optional[tuple] = None
         self._stamp = self._file_stamp()
@@ -544,6 +585,8 @@ class LiveConfig:
             setattr(self.argv, name, values[name])
         announce(f"Config changed: applying {', '.join(changed)}")
         self._apply_overlay()
+        if "background_mode" in changed:
+            self.background.set_mode(self.argv.background_mode)
         if "background_videos" in changed or "background_video" in changed:
             self._switch_background()
 

@@ -2,6 +2,7 @@
   "media_source": "local",
   "music_dir": "/home/radio/music/",
   "background_videos": ["submodules/obscustomsetup/assets/stream loop 1.mp4", "submodules/obscustomsetup/assets/stream loop 2.mp4"],
+  "background_mode": "per_track",
   "rtmp_url": "rtmp://127.0.0.1:1935/radio",
   "output_url": "rtmp://live.restream.io/live/YOUR_RESTREAM_KEY",
   "restream_client_id": "",

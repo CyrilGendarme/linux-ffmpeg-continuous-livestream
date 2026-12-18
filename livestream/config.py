@@ -53,6 +53,7 @@ class Option:
 
 MODES = ("radio", "playlist")
 MEDIA_SOURCES = ("local", "r2")
+BACKGROUND_MODES = ("per_track", "sequence")
 
 OPTIONS: List[Option] = [
     # -- Stream ---------------------------------------------------------------
@@ -73,6 +74,11 @@ OPTIONS: List[Option] = [
     Option("background_videos", str, None, "Stream", "Background videos",
            "Looping MP4/WEBM videos shown behind the overlay, as a comma-separated list (or a JSON list). All are "
            "prepared at startup; each track change fades the current video to black, then the next one in."),
+    Option("background_mode", str, BACKGROUND_MODES[0], "Stream", "Background order",
+           "per_track: each track change moves on to the next background video, which loops while the track "
+           "plays. sequence: each video plays once to its end, then the next one, in the listed order, whatever "
+           "the music does. Both fade through black between videos and loop the list.",
+           choices=BACKGROUND_MODES),
     Option("background_video", str, None, "Stream", "Background video",
            "A single looping MP4/WEBM shown behind the overlay; used when background_videos is empty.",
            path="file"),
@@ -192,7 +198,7 @@ OPTIONS: List[Option] = [
 ]
 OPTIONS_BY_NAME: Dict[str, Option] = {option.name: option for option in OPTIONS}
 # Options the runner picks up from the config file while streaming.
-LIVE_OPTIONS = ("background_videos", "background_video", "menu_text", "countdown_enabled", "countdown_hour", "countdown_minute")
+LIVE_OPTIONS = ("background_videos", "background_video", "background_mode", "menu_text", "countdown_enabled", "countdown_hour", "countdown_minute")
 
 
 def _flatten_list(value: Any) -> Any:

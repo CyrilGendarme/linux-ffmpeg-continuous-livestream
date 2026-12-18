@@ -47,15 +47,19 @@ class FakeFeed(BackgroundFeed):
     """Fake decoders; `hooks` maps a frame number to a callback run by the feed thread just after it reads that frame."""
 
     VALUES = {"a": 200, "b": 100, "c": 50}
+    LENGTH = 10  # frames per pass of each fake video (sequence mode)
 
-    def __init__(self, names, hooks=None) -> None:
-        super().__init__([Path(name) for name in names], SIZE, FPS)
+    def __init__(self, names, hooks=None, mode="per_track") -> None:
+        super().__init__([Path(name) for name in names], SIZE, FPS, mode=mode)
         # Every frame through _read_frame (the hooks count them): the fakes have no
         # pipe to splice from. test_resilience.BackgroundSpliceTest covers splicing.
         self._splice = False
         self.started = []
         self.hooks = hooks or {}
         self.reads = 0
+
+    def _frame_count(self, background: Path) -> int:
+        return self.LENGTH
 
     def _start(self, background: Path):
         self.started.append(background.name)
@@ -130,6 +134,48 @@ class BackgroundFeedTest(unittest.TestCase):
         lumas = luma_frames(feed, 12)
         self.assertEqual(lumas[-1], 50)
         self.assertIn(16, lumas)
+
+
+class SequenceModeTest(unittest.TestCase):
+    """background_mode "sequence": each video plays to its end, then the next, whatever the tracks do."""
+
+    def test_videos_follow_each_other_at_their_end_and_the_list_wraps(self):
+        feed = FakeFeed(["a", "b"], mode="sequence")
+        lumas = luma_frames(feed, 30)
+        # a: 6 full frames, then its last 4 frames fade out; b fades in over its first 4 frames.
+        self.assertEqual(lumas[:6], [200] * 6)
+        self.assertEqual(lumas[9], 16)  # a's last frame is black
+        self.assertEqual(lumas[13:16], [100] * 3)
+        self.assertEqual(lumas[19], 16)  # b's last frame
+        self.assertEqual(lumas[23:26], [200] * 3)  # back on a
+
+    def test_track_changes_are_ignored(self):
+        feed = FakeFeed(["a", "b"], mode="sequence")
+        feed.track_changed(Path("t1.mp3"))
+        feed.hooks = changes(feed, 1, 2)
+        self.assertEqual(luma_frames(feed, 6), [200] * 6)
+
+    def test_single_video_loops(self):
+        self.assertEqual(set(luma_frames(FakeFeed(["a"], mode="sequence"), 25)), {200})
+
+    def test_unknown_length_loops_until_a_mode_change(self):
+        feed = FakeFeed(["a", "b"], mode="sequence")
+        feed._lengths[Path("a")] = 0
+        self.assertEqual(set(luma_frames(feed, 20)), {200})
+
+    def test_mode_can_change_while_streaming(self):
+        feed = FakeFeed(["a", "b"], mode="sequence")
+        feed.track_changed(Path("t1.mp3"))
+        feed.hooks = {0: lambda: feed.set_mode("per_track"), 12: lambda: feed.track_changed(Path("t2.mp3"))}
+        lumas = luma_frames(feed, 22)
+        self.assertEqual(set(lumas[:13]), {200})  # no switch at a's end
+        self.assertEqual(lumas[-1], 100)  # the track change does it
+
+    def test_raw_length_is_its_frame_count(self):
+        with tempfile.TemporaryDirectory() as folder:
+            loop = Path(folder) / "a.yuv"
+            loop.write_bytes(bytes(FRAME * 7))
+            self.assertEqual(BackgroundFeed([loop], SIZE, FPS)._lengths[loop], 7)
 
 
 class RawLoopTest(unittest.TestCase):

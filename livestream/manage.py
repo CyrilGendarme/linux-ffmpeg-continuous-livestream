@@ -236,7 +236,7 @@ def next_offset() -> int:
 
 
 # Settings only the radio uses: not copied into a playlist stream.
-RADIO_ONLY = ("music_dir", "background_videos", "background_video", "rtmp_url", "menu_text", "countdown_enabled",
+RADIO_ONLY = ("music_dir", "background_videos", "background_video", "background_mode", "rtmp_url", "menu_text", "countdown_enabled",
               "countdown_hour", "countdown_minute", "track_fade_out_seconds", "track_fade_seconds",
               "loudness_normalize", "loudness_target", "loudness_max_gain", "overlay_fps", "background_size", "background_raw_cache",
               "background_bitrate", "profiles", "output_format")

@@ -37,7 +37,14 @@ Copy `config.example.json` to `config.json` and set at least:
 [Tracks in a bucket](#tracks-in-a-bucket-cloudflare-r2-or-s3)). Switching is a one-word change and a radio restart;
 the other side's settings can stay in the file. Left out, the bucket is used when `r2_bucket` is set.
 
-`background_videos` is a comma-separated list (or a JSON list). The videos are prepared once at startup; on each track change the picture fades to black and the next video fades in. A single `background_video` also works.
+`background_videos` is a comma-separated list (or a JSON list), played in the listed order and looped. The videos are prepared once at startup. A single `background_video` also works.
+
+`background_mode` says when the next video starts (both fade through black):
+
+- `"per_track"` (default): on each track change; each video loops while its track plays.
+- `"sequence"`: when the current video ends, whatever the music does; each video plays once, then the next one.
+
+Both settings apply while the radio is running: edit the config file and it switches without a restart.
 
 ## Tracks in a bucket (Cloudflare R2 or S3)
 
