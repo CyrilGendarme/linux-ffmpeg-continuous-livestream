@@ -25,6 +25,10 @@ BACKGROUND_VIDEO_DIRS = [
 # registered in the Restream app (default: https://<host of the page>/restream/callback/).
 RESTREAM_STATE_PATH = Path(os.environ.get("RESTREAM_STATE_PATH", str(BASE_DIR / ".certs" / "restream.json")))
 RESTREAM_REDIRECT_URI = os.environ.get("RESTREAM_REDIRECT_URI", "")
+# YouTube / Twitch / Kick OAuth tokens (see control_api/channels.py), and the public base URL of this server for
+# their redirect URIs, <base>/channels/<platform>/callback/ (default: the host of the page).
+CHANNELS_STATE_PATH = Path(os.environ.get("CHANNELS_STATE_PATH", str(BASE_DIR / ".certs" / "channels.json")))
+CHANNELS_REDIRECT_BASE = os.environ.get("CHANNELS_REDIRECT_BASE", "")
 # The OBS overlays' countdown target, kept in sync with countdown_hour/countdown_minute.
 STARTING_SOON_SCHEDULE_PATH = Path(
     os.environ.get(

@@ -64,6 +64,17 @@
   .channel .state { font-size: 13px; color: var(--muted); margin-top: 4px; min-height: 1em; }
   .channel .state.ok { color: var(--ok); } .channel .state.failed { color: var(--error); }
   code { font-size: 13px; overflow-wrap: anywhere; }
+  .dest { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0;
+          border-top: 1px solid var(--border); }
+  .dest:first-child { border-top: 0; }
+  .dest .name { font-weight: 600; } .dest .target { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  .platform { border-top: 1px solid var(--border); padding: 10px 0; }
+  .platform:first-child { border-top: 0; }
+  .platform .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .platform .current { font-size: 13px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
+  .platform img { max-width: 160px; border-radius: 6px; margin-top: 6px; display: block; }
+  .targets { display: flex; gap: 16px; flex-wrap: wrap; margin: 10px 0; }
+  .grid { display: grid; gap: 10px; margin-top: 12px; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -119,6 +130,46 @@
 
     <div class="actions"><button type="submit" class="primary" id="apply">Apply</button></div>
   </form>
+
+  <section id="dest-card" class="card" hidden>
+    <h2>Destinations</h2>
+    <div id="destinations"></div>
+    <p class="note" id="dest-note">Off: the stream is not sent there; the encoder and the other destinations keep
+      running. Applied within a second. Adding or removing a destination: <code>./streams.sh</code> and a restart.</p>
+  </section>
+
+  <section id="channels-card" class="card" hidden>
+    <h2>Stream channels (direct)</h2>
+    <div id="platforms"></div>
+    <div id="channels-edit" class="grid" hidden>
+      <div class="targets" id="channel-targets" aria-label="Platforms to update"></div>
+      <div>
+        <label class="block" for="ch-title">Title</label>
+        <div class="line" style="display:flex;gap:8px">
+          <input type="text" id="ch-title" maxlength="140" spellcheck="true" style="flex:1">
+          <button type="button" class="primary" id="ch-set-title">Set title</button>
+        </div>
+        <div class="help">At most 140 characters (100 on YouTube).</div>
+      </div>
+      <div>
+        <label class="block" for="ch-description">Description</label>
+        <textarea id="ch-description" rows="4" maxlength="5000" spellcheck="true"></textarea>
+        <div class="actions" style="margin-top:6px"><button type="button" class="primary" id="ch-set-description">Set description</button></div>
+        <div class="help">YouTube only: Twitch and Kick have no stream description.</div>
+      </div>
+      <div>
+        <label class="block" for="ch-thumbnail">Thumbnail</label>
+        <div class="line" style="display:flex;gap:8px;align-items:center">
+          <input type="file" id="ch-thumbnail" accept="image/jpeg,image/png" style="flex:1">
+          <button type="button" class="primary" id="ch-set-thumbnail">Upload</button>
+        </div>
+        <div class="help">YouTube only (Twitch and Kick make their own). JPEG or PNG, 1280x720, at most 2 MB.
+          Custom thumbnails need a verified YouTube channel.</div>
+      </div>
+      <ul class="results" id="channel-results" hidden></ul>
+    </div>
+    <div class="actions" style="margin-top:12px"><button type="button" id="reload-channels">Reload</button></div>
+  </section>
 
   <form id="title-form" class="card" hidden>
     <h2>Stream channels (Restream)</h2>
@@ -208,7 +259,7 @@
       render(result.data.show, result.data.backgrounds || []);
       $("#show").hidden = false;
       $("#banner").hidden = true;
-      await loadRestream();
+      await Promise.all([loadDestinations(), loadChannels(), loadRestream()]);
       button.textContent = "Reload";
     } catch (error) {
       banner("error", "Network error: " + error.message);
@@ -456,6 +507,187 @@
       button.disabled = false;
     }
   }
+
+  // ---- Destinations on/off -------------------------------------------------
+  const el = (tag, props, ...children) => {
+    const node = Object.assign(document.createElement(tag), props || {});
+    node.append(...children);
+    return node;
+  };
+
+  function renderDestinations(data) {
+    $("#dest-card").hidden = false;
+    const list = data.destinations || [];
+    if (!list.length) {
+      $("#destinations").replaceChildren(el("p", { className: "note", textContent: "No destination: add one with ./streams.sh." }));
+      return;
+    }
+    $("#destinations").replaceChildren(...list.map((item) => {
+      const toggle = el("input", { type: "checkbox", checked: item.on, disabled: !data.switchable,
+                                   ariaLabel: "Send to " + item.platform });
+      const state = el("span", { className: "state", textContent: item.on ? "On" : "Off" });
+      toggle.addEventListener("change", async () => {
+        toggle.disabled = true;
+        state.textContent = "…";
+        try {
+          const result = await call("POST", { id: item.id, on: toggle.checked }, "/api/destinations/");
+          if (result && result.ok) { renderDestinations(result.data); banner("ok", result.data.message); return; }
+          toggle.checked = !toggle.checked;
+          banner("error", (result && result.data.detail) || "Failed.");
+        } catch (error) {
+          toggle.checked = !toggle.checked;
+          banner("error", "Network error: " + error.message);
+        } finally {
+          toggle.disabled = !data.switchable;
+          state.textContent = toggle.checked ? "On" : "Off";
+        }
+      });
+      return el("div", { className: "dest" },
+        el("div", {}, el("div", { className: "name", textContent: item.platform }),
+                      el("div", { className: "target", textContent: item.target })),
+        el("label", { className: "switch" }, toggle, state));
+    }));
+    if (data.note) $("#destinations").append(el("p", { className: "note", textContent: data.note }));
+  }
+
+  async function loadDestinations() {
+    const result = await call("GET", null, "/api/destinations/");
+    if (result && result.ok) renderDestinations(result.data);
+  }
+
+  // ---- Channels: title / description / thumbnail on each platform ---------
+  let platforms = [];
+
+  function renderChannels(data) {
+    platforms = data.platforms || [];
+    $("#channels-card").hidden = false;
+    $("#platforms").replaceChildren(...platforms.map((item) => {
+      const head = el("div", { className: "head" }, el("strong", { textContent: item.label }));
+      const body = el("div", { className: "current" });
+      if (!item.configured) {
+        body.append("Not set up: create an app at ", el("a", { href: item.console, target: "_blank", rel: "noopener",
+          textContent: item.console.replace("https://", "") }), " with the redirect URI ",
+          el("code", { textContent: item.redirect_uri }), ", then enter its client ID and secret in ",
+          el("a", { href: "/config/", textContent: "All stream settings" }), " (Channels).");
+      } else if (!item.connected) {
+        const button = el("button", { type: "button", className: "primary", textContent: "Connect " + item.label });
+        button.addEventListener("click", () => connectChannel(item.platform));
+        head.append(button);
+        body.textContent = item.error || "Not connected.";
+      } else {
+        const button = el("button", { type: "button", textContent: "Disconnect" });
+        button.addEventListener("click", () => disconnectChannel(item.platform, item.label));
+        head.append(button);
+        const current = item.current || {};
+        body.append((item.account ? item.account + " · " : "") + "Can change: " + item.fields.join(", "));
+        if (item.error) body.append(el("div", { className: "err", textContent: item.error }));
+        if (current.title !== undefined) body.append(el("div", { textContent: "Title: " + (current.title || "(none)") }));
+        if (current.description) body.append(el("div", { textContent: "Description: " +
+          (current.description.length > 140 ? current.description.slice(0, 140) + "…" : current.description) }));
+        if (current.thumbnail_url) body.append(el("img", { src: current.thumbnail_url, alt: item.label + " thumbnail",
+                                                           referrerPolicy: "no-referrer" }));
+        if (current.url) body.append(el("div", {}, el("a", { href: current.url, target: "_blank", rel: "noopener",
+                                                              textContent: current.url })));
+      }
+      return el("div", { className: "platform" }, head, body);
+    }));
+    const connected = platforms.filter((item) => item.connected);
+    $("#channels-edit").hidden = !connected.length;
+    $("#channel-targets").replaceChildren(...connected.map((item) => {
+      const box = el("input", { type: "checkbox", checked: true });
+      box.dataset.platform = item.platform;
+      return el("label", { className: "switch" }, box, item.label);
+    }));
+    const first = connected.find((item) => item.current && item.current.title);
+    if (first && !$("#ch-title").value) $("#ch-title").value = first.current.title;
+    const withDescription = connected.find((item) => item.current && item.current.description !== undefined);
+    if (withDescription && !$("#ch-description").value) $("#ch-description").value = withDescription.current.description;
+  }
+
+  function chosenPlatforms() {
+    return [...$("#channel-targets").querySelectorAll("input:checked")].map((box) => box.dataset.platform);
+  }
+
+  function showResults(data) {
+    const list = $("#channel-results");
+    const shown = (data.results || []);
+    list.replaceChildren(...shown.map((item) => el("li", { className: item.ok ? "" : "failed",
+      textContent: item.name + ": " + (item.ok ? "updated" + (item.skipped && item.skipped.length
+        ? " (" + item.skipped.join(", ") + " not available)" : "") : item.error) })));
+    list.hidden = !shown.length;
+    banner(data.ok ? "ok" : "warn", data.message || data.detail || "Done.");
+  }
+
+  async function setChannelField(field, button) {
+    const chosen = chosenPlatforms();
+    if (!chosen.length) { banner("error", "Tick at least one platform."); return; }
+    button.disabled = true;
+    try {
+      const value = field === "title" ? $("#ch-title").value : $("#ch-description").value;
+      const result = await call("POST", { [field]: value, platforms: chosen }, "/api/channels/");
+      if (!result) return;
+      if (!result.ok) { banner("error", result.data.detail || "Failed (HTTP " + result.status + ")."); return; }
+      if (field === "title") $("#ch-title").value = result.data.title;
+      showResults(result.data);
+    } catch (error) {
+      banner("error", "Network error: " + error.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function setThumbnail() {
+    const file = $("#ch-thumbnail").files[0];
+    if (!file) { banner("error", "Choose an image first."); return; }
+    if (file.size > 2 * 1024 * 1024) { banner("error", "The thumbnail must be at most 2 MB."); return; }
+    const secret = $("#secret").value;
+    if (!secret) { banner("error", "Enter the admin secret first."); return; }
+    const form = new FormData();
+    form.append("thumbnail", file);
+    form.append("platforms", chosenPlatforms().join(","));
+    const button = $("#ch-set-thumbnail");
+    button.disabled = true;
+    try {
+      const response = await fetch("/api/channels/thumbnail/", { method: "POST", cache: "no-store",
+        headers: { "X-Instance-Key": secret }, body: form });
+      let data = {};
+      try { data = await response.json(); } catch (error) { /* non-JSON error page */ }
+      if (!response.ok) { banner("error", data.detail || "Failed (HTTP " + response.status + ")."); return; }
+      showResults(data);
+      if (data.ok) loadChannels();
+    } catch (error) {
+      banner("error", "Network error: " + error.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function loadChannels() {
+    const result = await call("GET", null, "/api/channels/");
+    if (result && result.ok) renderChannels(result.data);
+  }
+
+  async function connectChannel(name) {
+    const result = await call("POST", {}, "/api/channels/" + name + "/connect/");
+    if (!result) return;
+    if (!result.ok) { banner("error", result.data.detail || "Could not start (HTTP " + result.status + ")."); return; }
+    window.location.href = result.data.url;
+  }
+
+  async function disconnectChannel(name, label) {
+    const result = await call("DELETE", null, "/api/channels/" + name + "/");
+    if (result && result.ok) { banner("ok", label + " disconnected."); loadChannels(); }
+  }
+
+  const connectedHash = window.location.hash.match(/^#channels-connected-(\w+)$/);
+  if (connectedHash) {
+    banner("ok", connectedHash[1] + " connected. Enter the secret and load to set the title.");
+    history.replaceState(null, "", window.location.pathname);
+  }
+  $("#ch-set-title").addEventListener("click", (event) => setChannelField("title", event.currentTarget));
+  $("#ch-set-description").addEventListener("click", (event) => setChannelField("description", event.currentTarget));
+  $("#ch-set-thumbnail").addEventListener("click", setThumbnail);
+  $("#reload-channels").addEventListener("click", loadChannels);
 
   if (window.location.hash === "#restream-connected") {
     banner("ok", "Restream connected. Enter the secret and load to set the title.");

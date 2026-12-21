@@ -20,7 +20,10 @@ Starting or stopping the stream in OBS is all it takes.
 With several destinations (`output_url` is a list), the output goes to the
 MediaMTX path /out, and one copy per destination sends it on; each copy
 restarts on its own, so one destination failing or refusing the stream
-never touches the others:
+never touches the others. A destination listed in `output_off` (the show
+page's switches) is not sent to: the config file is watched, so turning one
+off or on applies within a second, without touching the encoder or the
+other destinations:
 
     /live --> output --> /out --+-- copy --> destination 1
                                 +-- copy --> destination 2
@@ -45,7 +48,7 @@ import urllib.request
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from .config import output_targets, parse_args
+from .config import output_off, output_targets, parse_args
 from .ffmpeg import (
     build_forward_command,
     build_live_reader_command,
@@ -367,8 +370,20 @@ class Forwarder:
         self.started_at = 0.0
         self.retry_at = 0.0
         self.failures = 0
+        self.enabled = True
 
-    def check(self, now: float, source_ready: bool) -> None:
+    def check(self, now: float, source_ready: bool, enabled: bool = True) -> None:
+        if not enabled:
+            if self.enabled:
+                self.log(f"{self.name}: turned off (output_off); the other destinations are not affected")
+                self.enabled = False
+            if self.process is not None:
+                self.stop()
+                self.process = None
+            return
+        if not self.enabled:
+            self.log(f"{self.name}: turned on again")
+            self.enabled, self.failures, self.retry_at = True, 0, now
         if self.process is not None:
             code = self.process.poll()
             if code is None:
@@ -412,9 +427,36 @@ class Forwarder:
                 self.process.wait(timeout=10)
 
 
+class OffWatch:
+    """The destinations turned off (output_off), re-read from the config file whenever it changes."""
+
+    def __init__(self, args) -> None:
+        self.path = Path(args.config) if getattr(args, "config", None) else None
+        self.urls = set(output_off(args))
+        self.stamp = self._stamp()
+
+    def _stamp(self):
+        try:
+            stat = self.path.stat()
+            return stat.st_mtime_ns, stat.st_size
+        except (AttributeError, OSError):
+            return None
+
+    def current(self) -> set:
+        stamp = self._stamp()
+        if stamp is not None and stamp != self.stamp:
+            self.stamp = stamp
+            try:
+                self.urls = set(output_off(json.loads(self.path.read_text(encoding="utf-8"))))
+            except (OSError, ValueError):
+                pass  # unreadable for now: keep the last list
+        return self.urls
+
+
 def run(args) -> None:
     instance = Instance.of(args)
     targets = output_targets(args)
+    off = OffWatch(args)
     obs = ObsMonitor(args.takeover_delay, args.release_timeout)
     forwarders: List[Forwarder] = []
     if len(targets) == 1:
@@ -423,6 +465,9 @@ def run(args) -> None:
         # One output onto /out; one copy per destination.
         output = Output(args, instance.rtmp_url(OUT_PATH), instance)
         forwarders = [Forwarder(number, url, args, instance) for number, url in enumerate(targets, 1)]
+    if len(targets) == 1 and targets[0] in off.urls:
+        announce(warning("output-off-ignored", "the only destination is in output_off: sending to it anyway "
+                         "(turning destinations off needs two or more)"))
     relay: Optional[Relay] = None
     retiring: List[Relay] = []
     on_air: Optional[str] = None
@@ -434,8 +479,9 @@ def run(args) -> None:
         while True:
             now = time.monotonic()
             output.check(now)
+            turned_off = off.current() if forwarders else set()
             for forwarder in forwarders:
-                forwarder.check(now, out_ready)
+                forwarder.check(now, out_ready, forwarder.url not in turned_off)
 
             try:
                 obs_info, radio_info = get_path(instance, OBS_PATH), get_path(instance, RADIO_PATH)

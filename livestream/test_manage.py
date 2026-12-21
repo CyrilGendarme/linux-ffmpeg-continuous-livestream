@@ -82,6 +82,32 @@ class ManageTest(unittest.TestCase):
                          ["rtmp://live.restream.io/live/re_main_SECRET", "rtmp://live.twitch.tv/app/live_123"])
         self.assertNotIn("re_main_SECRET", self.run_cli("list"))
 
+    def test_kick_and_rumble_take_the_dashboard_server(self):
+        kick = "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_us-west-2_ABCDEFGH"
+        for server in ("rtmps://fa723fc1b171.global-contribute.live-video.net",
+                       "fa723fc1b171.global-contribute.live-video.net/app/",
+                       "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app"):
+            self.assertEqual(manage.build_url("kick", "sk_us-west-2_ABCDEFGH", server), kick, server)
+        self.assertEqual(manage.build_url("rumble", "r-1234", ""), "rtmp://rtmp.rumble.com/live/r-1234")
+        self.assertEqual(manage.build_url("Rumble", "r-1234", "rtmp://rtmp2.rumble.com/live/"),
+                         "rtmp://rtmp2.rumble.com/live/r-1234")
+        with mock.patch("builtins.input", return_value=""):  # Enter keeps Rumble's usual server
+            self.assertEqual(manage.build_url("rumble", "r-1234"), "rtmp://rtmp.rumble.com/live/r-1234")
+        self.run_cli("add", "main", "kick", "--key", "sk_us-west-2_ABCDEFGH",
+                     "--server", "rtmps://fa723fc1b171.global-contribute.live-video.net")
+        self.assertEqual(self.config("main")["output_url"][-1], kick)
+        listing = self.run_cli("dest", "main")
+        self.assertIn("Kick", listing)
+        self.assertNotIn("ABCDEFGH", listing)
+        self.assertEqual(manage.platform_of("rtmp://rtmp.rumble.com/live/k"), "Rumble")
+        self.assertEqual(manage.platform_of("rtmps://ingest.global-contribute.live-video.net/app/k"), "Custom")
+        for platform, server in (("kick", ""), ("kick", "http://x.live-video.net/app"), ("kick", "rtmps://h/live"),
+                                 ("rumble", "rtmp://rtmp.rumble.com")):
+            with self.assertRaises(manage.UserError, msg=(platform, server)):
+                manage.build_url(platform, "key", server)
+        with self.assertRaises(manage.UserError):
+            manage.build_url("youtube", "key", "rtmp://elsewhere/live")
+
     def test_bad_input_is_refused(self):
         for args in (("add", "main", "http://nope"), ("add", "main", "youtube", "--key", "a b"),
                      ("new", "Bad Name"), ("remove", "main", "5"), ("dest", "missing"), ("new", "main")):

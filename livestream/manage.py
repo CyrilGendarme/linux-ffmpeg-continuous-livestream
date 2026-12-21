@@ -11,6 +11,8 @@ is sent, and starts or stops them.
     ./streams.sh new films --playlist bucket:videos/   # same, from the bucket folder videos/
     ./streams.sh dest second          # list its destinations
     ./streams.sh add second youtube   # asks for the stream key (hidden)
+    ./streams.sh add second kick      # asks for the stream URL (from the Kick dashboard), then the key
+    ./streams.sh add second rumble    # same; Enter keeps rtmp://rtmp.rumble.com/live
     ./streams.sh add second rtmp://host/app/KEY
     ./streams.sh remove second 2
     ./streams.sh start second         # also: stop, restart, status
@@ -27,6 +29,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from .config import _INSTANCE_NAME, _STREAM_URL, parse_list, uses_bucket, validate_config
 from .constants import REPO_ROOT
@@ -43,6 +46,14 @@ PLATFORMS: Dict[str, Tuple[str, str]] = {
     "twitch": ("Twitch", "rtmp://live.twitch.tv/app/"),
     "facebook": ("Facebook", "rtmps://live-api-s.facebook.com:443/rtmp/"),
 }
+
+# Platforms whose ingest server comes from the creator dashboard and can differ per account:
+# the server is asked as well as the key. name -> (label, default server or "" when there is none).
+SERVER_PLATFORMS: Dict[str, Tuple[str, str]] = {
+    "kick": ("Kick", ""),  # rtmps://<id>.global-contribute.live-video.net, shown under "Stream URL"
+    "rumble": ("Rumble", "rtmp://rtmp.rumble.com/live"),  # "Get the Streamer Configuration" on rumble.com/live
+}
+PLATFORM_NAMES = (*PLATFORMS, *SERVER_PLATFORMS)
 
 
 class UserError(Exception):
@@ -119,6 +130,11 @@ def platform_of(url: str) -> str:
     for label, base in PLATFORMS.values():
         if url.startswith(base):
             return label
+    host = urlsplit(url).hostname or ""
+    if host.endswith(".global-contribute.live-video.net") and not host.startswith("ingest."):
+        return "Kick"  # Twitch's own ingest on that network is ingest.global-contribute...
+    if host == "rumble.com" or host.endswith(".rumble.com"):
+        return "Rumble"
     return "Custom"
 
 
@@ -145,11 +161,43 @@ def check(name: str, data: dict) -> List[str]:
     return [f"{key}: {message}" for key, message in sorted(errors.items())]
 
 
-def build_url(platform_or_url: str, key: Optional[str] = None) -> str:
-    """A destination from a platform name and its key, or a full URL as it is."""
+def server_base(platform: str, server: str) -> str:
+    """The ingest URL the stream key is appended to, from the server copied from the platform's dashboard."""
+    label, default = SERVER_PLATFORMS[platform]
+    server = server.strip() or default
+    if not server:
+        raise UserError(f"Paste the {label} stream URL from its dashboard")
+    if "://" not in server:
+        server = ("rtmps://" if platform == "kick" else "rtmp://") + server
+    parts = urlsplit(server)
+    if parts.scheme not in {"rtmp", "rtmps"} or not parts.hostname or " " in server:
+        raise UserError(f"Not a {label} stream URL: {server}")
+    path = parts.path.strip("/")
+    if platform == "kick":
+        # Kick only takes RTMPS, on port 443, application "app" (the dashboard sometimes shows the host alone).
+        if path not in {"", "app"}:
+            raise UserError(f"Not a Kick stream URL (expected rtmps://….live-video.net/app): {server}")
+        return f"rtmps://{parts.hostname}:443/app/"
+    if not path:
+        raise UserError(f"The {label} stream URL has no path (e.g. {default}): {server}")
+    return f"{parts.scheme}://{parts.netloc}/{path}/"
+
+
+def build_url(platform_or_url: str, key: Optional[str] = None, server: Optional[str] = None) -> str:
+    """A destination from a platform name and its key (and server, for Kick and Rumble), or a full URL as it is."""
     choice = platform_or_url.strip()
-    if choice.lower() in PLATFORMS:
-        label, base = PLATFORMS[choice.lower()]
+    if choice.lower() in PLATFORMS or choice.lower() in SERVER_PLATFORMS:
+        platform = choice.lower()
+        if platform in SERVER_PLATFORMS:
+            label, default = SERVER_PLATFORMS[platform]
+            if server is None:
+                hint = f" [Enter: {default}]" if default else ""
+                server = input(f"{label} stream URL, from its dashboard{hint}: ")
+            base = server_base(platform, server)
+        else:
+            if server is not None:
+                raise UserError(f"--server is only for {' and '.join(SERVER_PLATFORMS)}")
+            label, base = PLATFORMS[platform]
         if key is None:
             key = getpass.getpass(f"{label} stream key (hidden): ")
         key = key.strip()
@@ -157,7 +205,7 @@ def build_url(platform_or_url: str, key: Optional[str] = None) -> str:
             raise UserError("The stream key is empty or contains / or spaces")
         return base + key
     if not _STREAM_URL.match(choice):
-        raise UserError(f"Not a platform ({', '.join(PLATFORMS)}) nor a URL starting with rtmp://, rtmps://, "
+        raise UserError(f"Not a platform ({', '.join(PLATFORM_NAMES)}) nor a URL starting with rtmp://, rtmps://, "
                         "udp://, tcp:// or srt://")
     return choice
 
@@ -191,14 +239,15 @@ def cmd_dest(name: str) -> None:
     targets = destinations(data)
     print(f"Stream {name} ({config_path(name).name}): {len(targets)} destination(s)")
     for number, url in enumerate(targets, 1):
-        print(f"  {number}) {platform_of(url):<9} {mask(url)}")
+        state = "  (off)" if url in parse_list(data.get("output_off")) else ""
+        print(f"  {number}) {platform_of(url):<9} {mask(url)}{state}")
     if not targets:
         print("  (none: add one with: add NAME PLATFORM|URL)")
 
 
-def cmd_add(name: str, platform_or_url: str, key: Optional[str] = None) -> None:
+def cmd_add(name: str, platform_or_url: str, key: Optional[str] = None, server: Optional[str] = None) -> None:
     data = load(name)
-    url = build_url(platform_or_url, key)
+    url = build_url(platform_or_url, key, server)
     targets = destinations(data)
     if url in targets:
         raise UserError("This destination is already there")
@@ -215,6 +264,11 @@ def cmd_remove(name: str, number: int) -> None:
         raise UserError(f"{name} has {len(targets)} destination(s): pick 1 to {len(targets)}")
     removed = targets.pop(number - 1)
     data["output_url"] = targets
+    off = [url for url in parse_list(data.get("output_off")) if url in targets]
+    if off:
+        data["output_off"] = off
+    else:
+        data.pop("output_off", None)
     save(name, data)
     print(f"Removed from {name}: {platform_of(removed)} {mask(removed)}")
     if not targets:
@@ -369,7 +423,7 @@ def stream_menu(name: str) -> None:
             if choice in {"b", ""}:
                 return
             if choice == "a":
-                options = "/".join(PLATFORMS)
+                options = "/".join(PLATFORM_NAMES)
                 value = input(f"Platform ({options}) or full URL: ").strip()
                 cmd_add(name, value)
             elif choice == "r":
@@ -398,8 +452,10 @@ def main(argv=None) -> int:
     p.add_argument("name")
     p = sub.add_parser("add", help="Add a destination: a platform (asks for the key) or a full URL")
     p.add_argument("name")
-    p.add_argument("target", help=f"{', '.join(PLATFORMS)} or a full rtmp(s)://... URL")
+    p.add_argument("target", help=f"{', '.join(PLATFORM_NAMES)} or a full rtmp(s)://... URL")
     p.add_argument("--key", help="Stream key (otherwise asked, hidden). Avoid: it stays in the shell history.")
+    p.add_argument("--server", help=f"{' and '.join(SERVER_PLATFORMS)}: the stream URL from the platform's "
+                   "dashboard (otherwise asked)")
     p = sub.add_parser("remove", help="Remove destination NUMBER (see: dest NAME)")
     p.add_argument("name")
     p.add_argument("number", type=int)
@@ -428,7 +484,7 @@ def main(argv=None) -> int:
         elif args.command == "dest":
             cmd_dest(args.name)
         elif args.command == "add":
-            cmd_add(args.name, args.target, args.key)
+            cmd_add(args.name, args.target, args.key, args.server)
         elif args.command == "remove":
             cmd_remove(args.name, args.number)
         elif args.command == "new":

@@ -20,7 +20,7 @@ _PROFILE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _INSTANCE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
 _STREAM_URL = re.compile(r"^(rtmps?|udp|tcp|srt)://\S+$")
 # Options holding a list, written as a JSON list or a comma-separated string.
-LIST_OPTIONS = ("background_videos", "output_url")
+LIST_OPTIONS = ("background_videos", "output_url", "output_off")
 DEFAULT_MENU_TEXT = "45 to 33 rpm\npopuri music"
 MENU_MAX_LINES = 4
 MENU_MAX_LENGTH = 200
@@ -134,6 +134,10 @@ OPTIONS: List[Option] = [
            "failing destination never affects the others. With the switcher, the radio's destination URL is the "
            "local MediaMTX radio path: rtmp://127.0.0.1:1935/radio (plus the instance's port offset).",
            nullable=True, secret=True),
+    Option("output_off", str, None, "Switcher", "Destinations turned off",
+           "Destinations of output_url that are not sent to for now (the show page's switches set this). Applied by "
+           "the running stream within a second, with two or more destinations; the others are not affected.",
+           nullable=True, secret=True, profile_override=False),
     Option("takeover_delay", float, 1.0, "Switcher", "OBS takeover delay (s)",
            "OBS must stream steadily this long before it replaces the radio.", minimum=0, maximum=30),
     Option("release_timeout", float, 3.0, "Switcher", "OBS loss timeout (s)",
@@ -186,6 +190,20 @@ OPTIONS: List[Option] = [
     Option("restream_client_secret", str, None, "Restream", "Restream app client secret",
            "Client secret of the same app. Its redirect URI must be https://<this server>/restream/callback/.",
            nullable=True, secret=True, profile_override=False),
+    # -- Channels (title, description, thumbnail on each platform; web app only) --
+    *[option for name, label, console in (
+        ("youtube", "YouTube", "an OAuth client (Web application) at console.cloud.google.com, with the YouTube "
+                               "Data API v3 enabled"),
+        ("twitch", "Twitch", "an application at dev.twitch.tv/console/apps"),
+        ("kick", "Kick", "an app at kick.com/settings/developer"),
+    ) for option in (
+        Option(f"{name}_client_id", str, None, "Channels", f"{label} app client ID",
+               f"From {console}, to set the stream title from the show page without Restream.",
+               nullable=True, profile_override=False),
+        Option(f"{name}_client_secret", str, None, "Channels", f"{label} app client secret",
+               f"Client secret of the same app. Its redirect URI must be https://<this server>/channels/{name}/callback/.",
+               nullable=True, secret=True, profile_override=False),
+    )],
     # -- Overlay (applied by the running stream without a restart) -------------
     Option("menu_text", str, DEFAULT_MENU_TEXT, "Overlay", "Today's menu",
            f"Lines under \"Today's menu\" (at most {MENU_MAX_LINES} lines).", profile_override=False, multiline=True),
@@ -227,6 +245,12 @@ def output_targets(settings: Any) -> List[str]:
         if url not in targets:
             targets.append(url)
     return targets
+
+
+def output_off(settings: Any) -> List[str]:
+    """Destinations turned off for now (output_off): the switcher does not send to them."""
+    return parse_list(getattr(settings, "output_off", None) if not isinstance(settings, dict)
+                      else settings.get("output_off"))
 
 
 def uses_bucket(settings: Any) -> bool:
@@ -304,7 +328,7 @@ def _validate_value(option: Option, value: Any, check_paths: bool) -> Tuple[Any,
             return None, f"must be at most {MENU_MAX_LENGTH} characters"
     if option.name == "rtmp_url" and not _STREAM_URL.match(value):
         return None, "must start with rtmp://, rtmps://, udp://, tcp:// or srt://"
-    if option.name == "output_url":
+    if option.name in ("output_url", "output_off"):
         for url in parse_list(value):
             if not _STREAM_URL.match(url):
                 return None, "each URL must start with rtmp://, rtmps://, udp://, tcp:// or srt://"

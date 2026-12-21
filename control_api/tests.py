@@ -368,3 +368,225 @@ class RestreamTests(TestCase):
                 HTTP_X_INSTANCE_KEY=SECRET,
             )
             self.assertEqual(response.status_code, 400)
+
+
+from django.core.files.uploadedfile import SimpleUploadedFile
+
+from . import channels
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+YT_SNIPPET = {"title": "Old title", "description": "Old description", "categoryId": "10", "tags": ["radio"],
+              "thumbnails": {"high": {"url": "https://i.ytimg.com/vi/vid1/hqdefault.jpg"}}}
+
+
+@override_settings(INSTANCE_API_KEY=STRONG_SECRET)
+class ChannelsTests(TestCase):
+    def setUp(self):
+        reset_failures()
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.config_path = base / "config.json"
+        self.config = {
+            "youtube_client_id": "ytid", "youtube_client_secret": "ytsecret",
+            "twitch_client_id": "twid", "twitch_client_secret": "twsecret",
+            "kick_client_id": "kid", "kick_client_secret": "ksecret",
+            "output_url": ["rtmp://a.rtmp.youtube.com/live2/YTKEY", "rtmp://live.twitch.tv/app/TWKEY"],
+        }
+        self.config_path.write_text(json.dumps(self.config))
+        self.settings = override_settings(STREAM_CONFIG_PATH=self.config_path,
+                                          CHANNELS_STATE_PATH=base / "channels.json",
+                                          CHANNELS_REDIRECT_BASE="https://radio.example")
+        self.settings.enable()
+        self.calls = []
+        self.broadcasts = {"active": [{"id": "vid1"}], "upcoming": []}
+
+    def tearDown(self):
+        self.settings.disable()
+        self.tmp.cleanup()
+
+    def fake(self, label, method, url, body=None, headers=None):
+        self.calls.append((method, url, body, headers or {}))
+        if url in (spec.token_url for spec in channels.PLATFORMS.values()):
+            fields = parse_qs(body.decode())
+            if fields.get("refresh_token") == ["revoked"]:
+                raise channels.ChannelError("refused (400): Token has been expired or revoked.", 400, "invalid_grant")
+            return {"access_token": f"access-{len(self.calls)}", "refresh_token": "refresh-new", "expires_in": 3600}
+        if "/liveBroadcasts?" in url:
+            status = parse_qs(urlsplit(url).query)["broadcastStatus"][0]
+            return {"items": self.broadcasts[status]}
+        if "/videos?" in url and method == "GET":
+            return {"items": [{"id": "vid1", "snippet": YT_SNIPPET}]}
+        if "/channels?part=snippet&mine=true" in url:
+            return {"items": [{"snippet": {"title": "DJ Channel"}}]}
+        if url.endswith("/helix/users"):
+            return {"data": [{"id": "42", "login": "dj", "display_name": "DJ"}]}
+        if "/helix/channels?" in url and method == "GET":
+            return {"data": [{"title": "Twitch title", "broadcaster_login": "dj"}]}
+        if url.endswith("/public/v1/channels") and method == "GET":
+            return {"data": [{"slug": "djkick", "stream_title": "Kick title"}]}
+        return {}
+
+    def connect(self, name):
+        response = self.client.post(f"/api/channels/{name}/connect/", HTTP_X_INSTANCE_KEY=STRONG_SECRET)
+        self.assertEqual(response.status_code, 200)
+        query = parse_qs(urlsplit(response.json()["url"]).query)
+        self.assertEqual(query["redirect_uri"], [f"https://radio.example/channels/{name}/callback/"])
+        with mock.patch.object(channels, "_request", side_effect=self.fake):
+            response = self.client.get(f"/channels/{name}/callback/", {"code": "the-code", "state": query["state"][0]})
+        self.assertEqual(response.status_code, 302)
+        return query
+
+    def post(self, payload):
+        with mock.patch.object(channels, "_request", side_effect=self.fake):
+            return self.client.post("/api/channels/", data=json.dumps(payload), content_type="application/json",
+                                    HTTP_X_INSTANCE_KEY=STRONG_SECRET)
+
+    def test_requires_secret(self):
+        self.assertEqual(self.client.get("/api/channels/").status_code, 401)
+        self.assertEqual(self.client.get("/api/destinations/").status_code, 401)
+        self.assertEqual(self.client.post("/api/channels/youtube/connect/").status_code, 401)
+
+    def test_connect_flows(self):
+        youtube = self.connect("youtube")
+        self.assertEqual((youtube["access_type"], youtube["prompt"]), (["offline"], ["consent"]))
+        self.assertNotIn("code_challenge", youtube)
+        kick = self.connect("kick")
+        self.assertEqual(kick["code_challenge_method"], ["S256"])
+        verifier = [parse_qs(call[2].decode()) for call in self.calls if call[1] == channels.PLATFORMS["kick"].token_url]
+        self.assertEqual(channels._pkce_challenge(verifier[0]["code_verifier"][0]), kick["code_challenge"][0])
+        self.connect("twitch")
+        state = json.loads((Path(self.tmp.name) / "channels.json").read_text())
+        self.assertEqual(state["youtube"]["account"], "DJ Channel")
+        self.assertEqual(state["twitch"]["user_id"], "42")
+        self.assertEqual(oct((Path(self.tmp.name) / "channels.json").stat().st_mode & 0o777), "0o600")
+        with mock.patch.object(channels, "_request", side_effect=self.fake):
+            listing = self.client.get("/api/channels/", HTTP_X_INSTANCE_KEY=STRONG_SECRET).json()["platforms"]
+        by_name = {item["platform"]: item for item in listing}
+        self.assertEqual(by_name["youtube"]["current"]["title"], "Old title")
+        self.assertEqual(by_name["youtube"]["current"]["thumbnail_url"], "https://i.ytimg.com/vi/vid1/hqdefault.jpg")
+        self.assertEqual(by_name["twitch"]["current"]["title"], "Twitch title")
+        self.assertEqual(by_name["kick"]["current"]["url"], "https://kick.com/djkick")
+
+    def test_forged_state_is_refused(self):
+        with mock.patch.object(channels, "_request", side_effect=self.fake):
+            response = self.client.get("/channels/youtube/callback/", {"code": "x", "state": "forged"})
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(channels.is_connected("youtube"))
+        # A state issued for one platform does not complete another.
+        query = parse_qs(urlsplit(self.client.post("/api/channels/kick/connect/",
+                                                   HTTP_X_INSTANCE_KEY=STRONG_SECRET).json()["url"]).query)
+        with mock.patch.object(channels, "_request", side_effect=self.fake):
+            response = self.client.get("/channels/twitch/callback/", {"code": "x", "state": query["state"][0]})
+        self.assertEqual(response.status_code, 400)
+
+    def test_title_on_every_platform(self):
+        for name in channels.PLATFORMS:
+            self.connect(name)
+        self.calls.clear()
+        response = self.post({"title": "  Disco   night  "})
+        data = response.json()
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["title"], "Disco night")
+        youtube = [call for call in self.calls if call[0] == "PUT"][0]
+        snippet = json.loads(youtube[2])["snippet"]
+        self.assertEqual(json.loads(youtube[2])["id"], "vid1")
+        # The rest of the snippet is sent back unchanged (videos.update replaces it whole).
+        self.assertEqual(snippet, {"title": "Disco night", "description": "Old description", "categoryId": "10",
+                                   "tags": ["radio"]})
+        twitch = [call for call in self.calls if call[0] == "PATCH" and "/helix/channels" in call[1]][0]
+        self.assertIn("broadcaster_id=42", twitch[1])
+        self.assertEqual(twitch[3]["Client-Id"], "twid")
+        kick = [call for call in self.calls if call[0] == "PATCH" and "/public/v1/channels" in call[1]][0]
+        self.assertEqual(json.loads(kick[2]), {"stream_title": "Disco night"})
+
+    def test_description_only_where_supported(self):
+        for name in channels.PLATFORMS:
+            self.connect(name)
+        data = self.post({"description": "Line 1\nLine 2", "platforms": ["youtube", "twitch"]}).json()
+        results = {item["platform"]: item for item in data["results"]}
+        self.assertEqual(set(results), {"youtube", "twitch"})
+        self.assertTrue(results["youtube"]["ok"])
+        self.assertTrue(results["twitch"]["unsupported"])
+        self.assertTrue(data["ok"])
+        self.assertIn("Not available on: Twitch", data["message"])
+
+    def test_youtube_rules_and_missing_broadcast(self):
+        self.connect("youtube")
+        data = self.post({"title": "x" * 120}).json()
+        self.assertIn("at most 100", data["results"][0]["error"])
+        data = self.post({"title": "a <b> title"}).json()
+        self.assertIn("< or >", data["results"][0]["error"])
+        self.broadcasts["active"] = []
+        data = self.post({"title": "Fine"}).json()
+        self.assertFalse(data["ok"])
+        self.assertIn("no live or upcoming broadcast", data["results"][0]["error"])
+        self.broadcasts["upcoming"] = [{"id": "next1"}]
+        self.calls.clear()
+        self.assertTrue(self.post({"title": "Fine"}).json()["ok"])
+        self.assertEqual(json.loads([call for call in self.calls if call[0] == "PUT"][0][2])["id"], "next1")
+
+    def test_validation(self):
+        for payload in ({"title": "  "}, {"title": "x" * 141}, {"description": 5}, {}, {"title": "t", "platforms": ["myspace"]}):
+            self.assertEqual(self.post(payload).status_code, 400, payload)
+
+    def test_thumbnail(self):
+        self.connect("youtube")
+        self.connect("twitch")
+        self.calls.clear()
+        with mock.patch.object(channels, "_request", side_effect=self.fake):
+            upload = SimpleUploadedFile("thumb.png", PNG, content_type="image/png")
+            data = self.client.post("/api/channels/thumbnail/", {"thumbnail": upload},
+                                    HTTP_X_INSTANCE_KEY=STRONG_SECRET).json()
+        self.assertTrue(data["ok"], data)
+        upload_call = [call for call in self.calls if "/thumbnails/set" in call[1]][0]
+        self.assertIn("videoId=vid1", upload_call[1])
+        self.assertEqual(upload_call[2], PNG)
+        self.assertEqual(upload_call[3]["Content-Type"], "image/png")
+        self.assertTrue({item["platform"]: item for item in data["results"]}["twitch"]["unsupported"])
+        for content in (b"GIF89a....", b"\xff\xd8\xff" + b"0" * (channels.MAX_THUMBNAIL_BYTES + 1)):
+            response = self.client.post("/api/channels/thumbnail/",
+                                        {"thumbnail": SimpleUploadedFile("t", content)},
+                                        HTTP_X_INSTANCE_KEY=STRONG_SECRET)
+            self.assertEqual(response.status_code, 400)
+
+    def test_refresh_and_revoked_token(self):
+        self.connect("twitch")
+        state_path = Path(self.tmp.name) / "channels.json"
+        state = json.loads(state_path.read_text())
+        state["twitch"]["expires_at"] = 0
+        state_path.write_text(json.dumps(state))
+        self.assertTrue(self.post({"title": "After refresh"}).json()["ok"])
+        state = json.loads(state_path.read_text())
+        state["twitch"].update(expires_at=0, refresh_token="revoked")
+        state_path.write_text(json.dumps(state))
+        data = self.post({"title": "Again"}).json()
+        self.assertIn("connect it again", data["results"][0]["error"])
+        self.assertFalse(channels.is_connected("twitch"))
+
+    def test_destinations_on_off(self):
+        listing = self.client.get("/api/destinations/", HTTP_X_INSTANCE_KEY=STRONG_SECRET).json()
+        self.assertTrue(listing["switchable"])
+        self.assertNotIn("YTKEY", json.dumps(listing))
+        self.assertEqual([item["platform"] for item in listing["destinations"]], ["YouTube", "Twitch"])
+        twitch = listing["destinations"][1]["id"]
+        response = self.client.post("/api/destinations/", data=json.dumps({"id": twitch, "on": False}),
+                                    content_type="application/json", HTTP_X_INSTANCE_KEY=STRONG_SECRET)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["destinations"][1]["on"])
+        self.assertEqual(json.loads(self.config_path.read_text())["output_off"], ["rtmp://live.twitch.tv/app/TWKEY"])
+        self.client.post("/api/destinations/", data=json.dumps({"id": twitch, "on": True}),
+                         content_type="application/json", HTTP_X_INSTANCE_KEY=STRONG_SECRET)
+        self.assertNotIn("output_off", json.loads(self.config_path.read_text()))
+        for payload, status in (({"id": "unknown", "on": False}, 404), ({"id": twitch, "on": "no"}, 400)):
+            response = self.client.post("/api/destinations/", data=json.dumps(payload),
+                                        content_type="application/json", HTTP_X_INSTANCE_KEY=STRONG_SECRET)
+            self.assertEqual(response.status_code, status)
+
+    def test_single_destination_cannot_be_turned_off(self):
+        self.config_path.write_text(json.dumps({**self.config, "output_url": ["rtmp://live.twitch.tv/app/TWKEY"]}))
+        listing = self.client.get("/api/destinations/", HTTP_X_INSTANCE_KEY=STRONG_SECRET).json()
+        self.assertFalse(listing["switchable"])
+        response = self.client.post("/api/destinations/", data=json.dumps({"id": listing["destinations"][0]["id"],
+                                                                           "on": False}),
+                                    content_type="application/json", HTTP_X_INSTANCE_KEY=STRONG_SECRET)
+        self.assertEqual(response.status_code, 409)

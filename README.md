@@ -132,6 +132,45 @@ If one platform fails, only that one is retried; the others keep streaming. In t
 > How it works: the video is encoded once, then copied to each URL (no extra CPU, a bit more upload).
 > With a single URL nothing changes.
 
+### Turn a destination off and on (show page)
+
+The show page (`/show/`) lists the destinations, with their keys hidden, and a switch for each. Off: that platform
+is no longer sent to; the encoder and the other destinations keep running. It applies within a second, with no
+restart (the switcher watches `output_off` in the config file). It needs two or more destinations: with only one,
+the stream goes to it directly. Adding or removing a destination still means `./streams.sh` and a restart.
+`./streams.sh dest NAME` marks the ones turned off with `(off)`.
+
+### Title, description and thumbnail without Restream
+
+The show page's "Stream channels (direct)" card sets them on each platform through its own API:
+
+| Platform | Title | Description | Thumbnail |
+|---|---|---|---|
+| YouTube | yes (max 100 characters, no `<` `>`) | yes | yes (JPEG/PNG, max 2 MB; the channel must be verified) |
+| Twitch | yes (max 140) | no such thing | no: Twitch makes its own |
+| Kick | yes | no | no |
+| Facebook, Rumble | no API for this: set them on their sites | | |
+
+On YouTube it changes the live broadcast (the one on air, else the next scheduled one), so the stream has to reach
+YouTube first. Set up each platform once:
+
+1. Create an OAuth app with the redirect URI `https://<this server>/channels/<platform>/callback/`
+   (`youtube`, `twitch` or `kick`):
+   - **YouTube**: [Google Cloud console](https://console.cloud.google.com/apis/credentials): enable the YouTube
+     Data API v3, then create an OAuth client ID of type "Web application". On the OAuth consent screen, set the
+     publishing status to **In production**: while it is "Testing", Google ends the connection after 7 days.
+     Google then shows an "unverified app" warning when you connect; that is expected for your own app.
+   - **Twitch**: [dev.twitch.tv/console/apps](https://dev.twitch.tv/console/apps), category "Broadcaster Suite",
+     client type "Confidential".
+   - **Kick**: [kick.com/settings/developer](https://kick.com/settings/developer).
+2. Enter its client ID and secret in the web editor (`/config/`, "Channels" section).
+3. On the show page, enter the admin secret, Load, then "Connect" on that platform.
+
+Behind a proxy, or if the page is opened by another address than the public one, set `CHANNELS_REDIRECT_BASE`
+(e.g. `https://radio.example.com`) for the control API. The tokens are kept in `.certs/channels.json` (mode 0600,
+`CHANNELS_STATE_PATH`). YouTube API quota: each page load costs ~2 units, each title or thumbnail change ~50, out of
+10,000 a day.
+
 ## Run several streams at the same time
 
 Each stream is fully independent (its own music, videos, stream key, logs). The first stream is `config.json`, as
@@ -215,7 +254,17 @@ Or use one command at a time:
 ./streams.sh delete second             # stop it and remove its config
 ```
 
-Platforms known by name: `restream`, `youtube`, `twitch`, `facebook`. The stream called `main` is `config.json`.
+Platforms known by name: `restream`, `youtube`, `twitch`, `facebook`, `kick`, `rumble`. The stream called `main` is
+`config.json`.
+
+Kick and Rumble also ask for the stream URL shown in their dashboard, then the key:
+
+- **Kick**: creator dashboard, Settings > Stream URL & Key. Paste the stream URL as shown; it is sent over RTMPS on
+  port 443 (`:443/app` is added when missing). The host differs between accounts, so there is no default.
+- **Rumble**: rumble.com/live > Get the Streamer Configuration. Enter keeps `rtmp://rtmp.rumble.com/live`. Use the
+  static stream key if your account has one: a per-event key stops working after that event.
+
+Without the menu: `./streams.sh add main kick --server rtmps://….live-video.net` (the key is then asked, hidden).
 After changing the destinations of a running stream, restart it. Each save keeps the previous file as `.bak`.
 
 ## Lighter on CPU
