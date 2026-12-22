@@ -82,6 +82,10 @@ class ManageTest(unittest.TestCase):
                          ["rtmp://live.restream.io/live/re_main_SECRET", "rtmp://live.twitch.tv/app/live_123"])
         self.assertNotIn("re_main_SECRET", self.run_cli("list"))
 
+    def test_mixcloud(self):
+        self.assertEqual(manage.build_url("mixcloud", "mc-key-123"), "rtmp://rtmp.mixcloud.com/broadcast/mc-key-123")
+        self.assertEqual(manage.platform_of("rtmp://rtmp.mixcloud.com/broadcast/k"), "Mixcloud")
+
     def test_kick_and_rumble_take_the_dashboard_server(self):
         kick = "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_us-west-2_ABCDEFGH"
         for server in ("rtmps://fa723fc1b171.global-contribute.live-video.net",

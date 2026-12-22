@@ -45,6 +45,7 @@ PLATFORMS: Dict[str, Tuple[str, str]] = {
     "youtube": ("YouTube", "rtmp://a.rtmp.youtube.com/live2/"),
     "twitch": ("Twitch", "rtmp://live.twitch.tv/app/"),
     "facebook": ("Facebook", "rtmps://live-api-s.facebook.com:443/rtmp/"),
+    "mixcloud": ("Mixcloud", "rtmp://rtmp.mixcloud.com/broadcast/"),  # key: mixcloud.com/live/new
 }
 
 # Platforms whose ingest server comes from the creator dashboard and can differ per account:

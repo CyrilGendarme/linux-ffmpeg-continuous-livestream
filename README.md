@@ -149,7 +149,7 @@ The show page's "Stream channels (direct)" card sets them on each platform throu
 | YouTube | yes (max 100 characters, no `<` `>`) | yes | yes (JPEG/PNG, max 2 MB; the channel must be verified) |
 | Twitch | yes (max 140) | no such thing | no: Twitch makes its own |
 | Kick | yes | no | no |
-| Facebook, Rumble | no API for this: set them on their sites | | |
+| Facebook, Rumble, Mixcloud | no API for this: set them on their sites | | |
 
 On YouTube it changes the live broadcast (the one on air, else the next scheduled one), so the stream has to reach
 YouTube first. Set up each platform once:
@@ -254,7 +254,7 @@ Or use one command at a time:
 ./streams.sh delete second             # stop it and remove its config
 ```
 
-Platforms known by name: `restream`, `youtube`, `twitch`, `facebook`, `kick`, `rumble`. The stream called `main` is
+Platforms known by name: `restream`, `youtube`, `twitch`, `facebook`, `mixcloud`, `kick`, `rumble`. The stream called `main` is
 `config.json`.
 
 Kick and Rumble also ask for the stream URL shown in their dashboard, then the key:
