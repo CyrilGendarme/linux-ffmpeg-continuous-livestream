@@ -95,3 +95,51 @@ def clock(seconds: float) -> str:
     """M:SS for positions in a track."""
     seconds = max(0, int(seconds))
     return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+class DriftMonitor:
+    """How far a stream's media time has drifted from real time since it started.
+
+    A live platform places a viewer who joins by the stream's timeline. Media
+    time minutes behind (or ahead of) the wall clock puts new viewers on a
+    stale point: a second of picture, a spinner, then a jump to what is live.
+    Viewers already watching notice nothing. Running at 99% of real time is
+    too little for a "slow" incident but adds up to 36 s per hour.
+
+    update() returns ("drift", message) once the gap reaches WARN_SECONDS and
+    again each further STEP_SECONDS, and ("drift-end", message) once it is back
+    under RECOVERED_SECONDS. The origin is taken over the first
+    SETTLE_SECONDS, while the start-up burst (the last keyframe interval sent
+    at once) settles.
+    """
+
+    WARN_SECONDS = 3.0
+    STEP_SECONDS = 10.0
+    RECOVERED_SECONDS = 1.0
+    SETTLE_SECONDS = 10.0
+
+    def __init__(self) -> None:
+        self._first: Optional[float] = None  # wall time of the first sample
+        self._origin: Optional[float] = None  # wall time at which media time was 0
+        self._reported = 0.0  # gap size of the last report, 0 when none is open
+        self.drift = 0.0  # > 0: media time ahead of real time, < 0: behind
+
+    def update(self, media_seconds: float, now: Optional[float] = None) -> list:
+        now = time.monotonic() if now is None else now
+        if self._first is None:
+            self._first = now
+        if now - self._first < self.SETTLE_SECONDS or self._origin is None:
+            self._origin = now - media_seconds
+            return []
+        self.drift = media_seconds - (now - self._origin)
+        gap = abs(self.drift)
+        side = "ahead of" if self.drift > 0 else "behind"
+        elapsed = clock(now - self._first)
+        if gap >= max(self.WARN_SECONDS, self._reported + self.STEP_SECONDS if self._reported else 0.0):
+            self._reported = gap
+            return [("drift", f"stream time is {gap:.1f}s {side} real time after {elapsed} "
+                              "(viewers who join now may start on a stale point, then jump)")]
+        if self._reported and gap < self.RECOVERED_SECONDS:
+            self._reported = 0.0
+            return [("drift-end", f"stream time back in step with real time after {elapsed}")]
+        return []

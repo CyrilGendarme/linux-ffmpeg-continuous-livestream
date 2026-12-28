@@ -704,6 +704,7 @@ class ProgressWatchdog:
         self.last_change = time.monotonic()
         self.out_seconds = 0.0  # media time written so far
         self.fps = fps
+        self.drift = health.DriftMonitor()
         self._history: "deque[Tuple[float, int]]" = deque()  # (monotonic, frame) per progress report
         self._first_frame_at: Optional[float] = None
         self._frozen_since: Optional[float] = None
@@ -741,7 +742,7 @@ class ProgressWatchdog:
         return time.monotonic() - self.last_change
 
     def incidents(self) -> List[Tuple[str, str]]:
-        """(kind, message) for each freeze or slow stretch that began or ended since the last call."""
+        """(kind, message) for each freeze, slow stretch or drift from real time that began or ended since the last call."""
         found = []
         if not self.started:
             return found
@@ -768,10 +769,26 @@ class ProgressWatchdog:
                     found.append(("slow-end", f"back to real time after {last_time - self._slow_since:.0f}s "
                                   f"(lowest {self._slowest:.1f} of {self.fps:g} fps)"))
                     self._slow_since = None
+        if self.out_seconds > 0:
+            found += self.drift.update(self.out_seconds)
         return found
 
 
 STARTUP_GRACE_SECONDS = 30.0
+
+
+def drift_resync_reason(watchdog: ProgressWatchdog, limit: Optional[float]) -> Optional[str]:
+    """Why the encoder must restart to get back in step with real time, or None.
+
+    A new encoder starts its timestamps afresh, and the switcher's retime then
+    puts the outgoing stream back on the wall clock. The audio still queued in
+    the old encoder is replayed (see run_cycle), so listeners lose nothing.
+    """
+    behind = -watchdog.drift.drift
+    if not limit or behind <= limit:
+        return None
+    return (f"stream time {behind:.0f}s behind real time (the machine could not keep up); restarting the "
+            "encoder to resync, as viewers joining now would start on a stale point")
 
 
 def exit_hint(returncode: Optional[int], watchdog: ProgressWatchdog) -> str:
@@ -834,6 +851,9 @@ def run_cycle(feeder: AudioFeeder, overlay: OverlayFeed, live: LiveConfig, argv,
         limit = argv.stall_timeout if watchdog.started else argv.stall_timeout + STARTUP_GRACE_SECONDS
         if watchdog.seconds_since_progress() > limit:
             raise RuntimeError(f"No video frame output for {watchdog.seconds_since_progress():.0f}s (connection stalled?)")
+        reason = drift_resync_reason(watchdog, getattr(argv, "drift_resync", None))
+        if reason:
+            raise RuntimeError(reason)
 
     try:
         while process.poll() is None:

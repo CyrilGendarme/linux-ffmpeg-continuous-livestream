@@ -15,8 +15,8 @@ from unittest import mock
 
 from livestream import flv
 from livestream.audio_feed import AudioFeeder
-from livestream.health import clock, snapshot, warning
-from livestream.runner import ProgressWatchdog, describe_audio_loss
+from livestream.health import DriftMonitor, clock, snapshot, warning
+from livestream.runner import ProgressWatchdog, describe_audio_loss, drift_resync_reason
 
 
 def make_track(path: Path, seconds: float) -> None:
@@ -171,6 +171,58 @@ class HealthTest(unittest.TestCase):
         self.assertRegex(line, r"^WARNING \d{4}-\d\d-\d\d \d\d:\d\d:\d\d radio-freeze: no frame \| ")
         self.assertIn("mem ", snapshot())
         self.assertEqual(clock(125.9), "2:05")
+
+
+class DriftTest(unittest.TestCase):
+    """Media time against real time: what places a joining viewer on a stale point."""
+
+    def run_at(self, rate: float, seconds: int, monitor=None):
+        """Feed one sample per second of a stream running at `rate` x real time; returns the reports."""
+        monitor = monitor or DriftMonitor()
+        reports = []
+        for second in range(seconds + 1):
+            reports += monitor.update(second * rate, now=1000.0 + second)
+        return monitor, reports
+
+    def test_real_time_is_quiet(self):
+        _monitor, reports = self.run_at(1.0, 3600)
+        self.assertEqual(reports, [])
+
+    def test_too_slow_for_a_slow_incident_still_adds_up(self):
+        monitor, reports = self.run_at(0.99, 3600)  # 99%: 36 s behind after an hour
+        self.assertAlmostEqual(monitor.drift, -35.9, places=1)
+        self.assertEqual([kind for kind, _ in reports], ["drift"] * 4)  # at 3, 13, 23 and 33 s
+        self.assertIn("3.0s behind real time after 5:10", reports[0][1])
+
+    def test_start_up_burst_is_not_drift_and_recovery_is_reported(self):
+        monitor = DriftMonitor()
+        self.assertEqual(monitor.update(2.0, now=0.0), [])  # the last keyframe interval, sent at once
+        self.assertEqual(monitor.update(2.5, now=0.5), [])
+        for second in range(1, 15):
+            self.assertEqual(monitor.update(2.0 + second, now=float(second)), [])
+        (kind, message), = monitor.update(30.0, now=20.0)  # 14 s of media too many in 6 s
+        self.assertEqual(kind, "drift")
+        self.assertIn("ahead of real time", message)
+        (kind, _message), = monitor.update(22.5, now=21.0)  # the source clock went back
+        self.assertEqual(kind, "drift-end")
+
+
+class DriftResyncTest(unittest.TestCase):
+    def watchdog(self, drift: float) -> ProgressWatchdog:
+        watchdog = ProgressWatchdog(SimpleNamespace(stdout=[]), fps=30)
+        watchdog.drift.drift = drift
+        return watchdog
+
+    def test_restarts_once_too_far_behind(self):
+        reason = drift_resync_reason(self.watchdog(-12.4), 10.0)
+        self.assertIn("12s behind real time", reason)
+        self.assertIn("restarting the encoder to resync", reason)
+
+    def test_within_the_limit_ahead_or_disabled(self):
+        self.assertIsNone(drift_resync_reason(self.watchdog(-9.0), 10.0))
+        self.assertIsNone(drift_resync_reason(self.watchdog(30.0), 10.0))  # ahead: a restart would not help
+        self.assertIsNone(drift_resync_reason(self.watchdog(-60.0), 0.0))
+        self.assertIsNone(drift_resync_reason(self.watchdog(-60.0), None))
 
 
 if __name__ == "__main__":

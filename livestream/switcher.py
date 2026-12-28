@@ -322,6 +322,7 @@ class CopyWatchdog:
         self.out_us: Optional[int] = None
         self.last_change = time.monotonic()
         self._frozen_since: Optional[float] = None
+        self.drift = health.DriftMonitor()  # what the destination receives, against real time
         threading.Thread(target=self._read, args=(process,), name="forward-progress", daemon=True).start()
 
     def _read(self, process: subprocess.Popen) -> None:
@@ -343,17 +344,21 @@ class CopyWatchdog:
         return time.monotonic() - self.last_change
 
     def incidents(self) -> List[Tuple[str, str]]:
-        """("freeze", ...) when nothing has been sent for FREEZE_WARN_SECONDS, ("freeze-end", ...) once it flows again."""
+        """("freeze", ...) when nothing has been sent for FREEZE_WARN_SECONDS, ("freeze-end", ...) once it flows again.
+
+        Also ("drift", ...) / ("drift-end", ...) from a DriftMonitor on the output time.
+        """
         if not self.started:
             return []
+        found = []
         stalled = self.seconds_since_progress()
         if self._frozen_since is None and stalled > FREEZE_WARN_SECONDS:
             self._frozen_since = self.last_change
-            return [("freeze", f"nothing sent for {stalled:.1f}s")]
-        if self._frozen_since is not None and stalled <= FREEZE_WARN_SECONDS:
+            found.append(("freeze", f"nothing sent for {stalled:.1f}s"))
+        elif self._frozen_since is not None and stalled <= FREEZE_WARN_SECONDS:
             frozen, self._frozen_since = self.last_change - self._frozen_since, None
-            return [("freeze-end", f"sending again after a {frozen:.1f}s freeze")]
-        return []
+            found.append(("freeze-end", f"sending again after a {frozen:.1f}s freeze"))
+        return found + self.drift.update(self.out_us / 1_000_000)
 
 
 class Forwarder:
