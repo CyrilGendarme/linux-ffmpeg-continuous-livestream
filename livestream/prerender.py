@@ -30,7 +30,7 @@ ESTIMATED_RENDER_SECONDS = 0.015  # first guess per frame; refined while renderi
 
 def _worker_main(connection, fps: float) -> None:
     try:
-        os.nice(19)
+        os.nice(19 - os.nice(0))  # nice 19, whatever the radio's own priority
     except OSError:
         pass
     from .overlay import OverlayRenderer  # imported in the child process

@@ -1,3 +1,4 @@
+import os
 import shutil
 from pathlib import Path
 from typing import List, Optional
@@ -40,12 +41,22 @@ def overlay_queue_size(fps: float) -> int:
     return max(4, round(OVERLAY_QUEUE_SECONDS * fps))
 
 
+def lowest_nice_step() -> int:
+    """Increment that brings this process's children to nice 19 (nice is relative to the parent).
+
+    The pipeline itself runs at a raised priority (nice -15, see
+    radiofull-headless.sh): "nice -n 19" alone would leave its background
+    work at +4, still above every ordinary program.
+    """
+    return 19 - os.nice(0) if hasattr(os, "nice") else 19
+
+
 def low_priority(cmd: List[str]) -> List[str]:
     """Run `cmd` at the lowest CPU and disk priority (Linux), so it never competes with the stream."""
-    if shutil.which("nice"):
+    if hasattr(os, "nice") and shutil.which("nice"):
         if shutil.which("ionice"):
             cmd = ["ionice", "-c", "3", *cmd]
-        cmd = ["nice", "-n", "19", *cmd]
+        cmd = ["nice", "-n", str(lowest_nice_step()), *cmd]
     return cmd
 
 

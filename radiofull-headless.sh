@@ -102,9 +102,14 @@ load_instance() {
 # a shell session...), and protection from the out-of-memory killer, which
 # would otherwise pick the biggest process: the radio. Children (encoders,
 # decoders) inherit both. Background work inside the radio (loudness scan,
-# overlay pre-rendering) lowers its own priority from there.
-PIPELINE_NICE=-10
+# overlay pre-rendering) drops to nice 19 on its own.
+# -15 gets the pipeline ~28 times the CPU share of a normal process (nice 0).
+PIPELINE_NICE=-15
 PIPELINE_OOM_SCORE_ADJ=-900
+# systemd units only: share against the other services and login sessions
+# (default 100), applied by the kernel before nice even comes into play.
+PIPELINE_CPU_WEIGHT=1000
+PIPELINE_IO_WEIGHT=1000
 SYSTEMD_DIR=/etc/systemd/system
 TARGET="$UNIT_PREFIX.target"
 SYSTEMD_UNITS=("$UNIT_PREFIX-mediamtx.service" "$UNIT_PREFIX-radio.service" "$UNIT_PREFIX-switcher.service")
@@ -119,23 +124,26 @@ LOGROTATE_UNITS=(radio-logrotate.service radio-logrotate.timer)
 LOG_MAX_SIZE=20M  # rotated as soon as a log is bigger than this (checked hourly)
 LOG_KEEP=14       # rotations kept, compressed: at most ~15 x 20 MB per log
 
-# Best effort for the nohup launcher: needs passwordless sudo (the systemd
-# units installed by "install-systemd" set this up without it).
+# For the nohup launcher: raising a priority needs root, so this asks for the
+# sudo password once if it is not cached (the systemd units installed by
+# "install-systemd" set all of this up without asking).
 prioritize() {
     local name="$1" pid="$2"
 
-    if ! sudo -n true 2>/dev/null; then
-        echo "  $name keeps the default priority (no passwordless sudo; '$0 install-systemd' sets it up)"
+    if ! sudo -n true 2>/dev/null && ! { [[ -t 0 ]] && sudo -v; }; then
+        echo "  $name keeps the default priority (no sudo; '$0 install-systemd' sets it up once and for all)"
         return 0
     fi
 
-    # The restart loop leads its own process group: renice all of it.
+    # The restart loop leads its own process group: all of it, and everything
+    # it starts later (restarts, encoders, decoders), inherits these settings.
     sudo -n renice -n "$PIPELINE_NICE" -g "$pid" >/dev/null 2>&1 || true
+    sudo -n ionice -c 2 -n 0 -P "$pid" >/dev/null 2>&1 || true
     local member
     for member in $(pgrep -g "$pid" 2>/dev/null); do
         echo "$PIPELINE_OOM_SCORE_ADJ" | sudo -n tee "/proc/$member/oom_score_adj" >/dev/null 2>&1 || true
     done
-    echo "  $name: nice $PIPELINE_NICE, oom_score_adj $PIPELINE_OOM_SCORE_ADJ"
+    echo "  $name: nice $(ps -o ni= -p "$pid" | tr -d ' '), disk best-effort 0, oom_score_adj $PIPELINE_OOM_SCORE_ADJ"
 }
 
 systemd_active() {
@@ -238,6 +246,8 @@ install_systemd() {
         "OOMScoreAdjust=$PIPELINE_OOM_SCORE_ADJ"
         "IOSchedulingClass=best-effort"
         "IOSchedulingPriority=0"
+        "CPUWeight=$PIPELINE_CPU_WEIGHT"
+        "IOWeight=$PIPELINE_IO_WEIGHT"
         "Environment=PYTHONUNBUFFERED=1"
         "TimeoutStopSec=20"
         "StandardError=inherit"
@@ -554,7 +564,7 @@ case "${1:-start}" in
             if [[ -f "$pidfile" ]]; then
                 pid="$(cat "$pidfile")"
                 if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-                    echo "$name: RUNNING (PID $pid)"
+                    echo "$name: RUNNING (PID $pid, nice $(ps -o ni= -p "$pid" | tr -d ' '))"
                 else
                     echo "$name: NOT RUNNING (stale PID file)"
                 fi
