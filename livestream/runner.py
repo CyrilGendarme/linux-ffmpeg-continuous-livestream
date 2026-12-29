@@ -902,7 +902,9 @@ def run_cycle(feeder: AudioFeeder, overlay: OverlayFeed, live: LiveConfig, argv,
                 continue
             fields = overlay.track_started(track)  # metadata/cover usually prefetched already
             live.background.track_changed(track)
-            announce(f"Now playing: {fields['center']}")
+            # The time lets a viewer's experience be matched against the log (it runs a few seconds
+            # ahead of what is broadcast: the encoder's queues).
+            announce(f"Now playing: {fields['center']} ({time.strftime('%Y-%m-%d %H:%M:%S')})")
         raise RuntimeError(f"FFmpeg exited with code {process.returncode}{exit_hint(process.returncode, watchdog)}")
     except Exception as exc:
         failure = exc
