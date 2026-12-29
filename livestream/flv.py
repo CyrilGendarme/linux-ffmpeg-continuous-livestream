@@ -17,7 +17,7 @@ pauses) and each wait for input longer than INPUT_GAP_SECONDS ("input-gap").
 """
 
 import time
-from typing import BinaryIO, Callable, Dict, Tuple
+from typing import BinaryIO, Callable, Dict, Optional, Tuple
 
 JUMP_MS = 300  # larger steps within one track are discontinuities (frames are 20-40 ms apart)
 INPUT_GAP_SECONDS = 2.0
@@ -71,16 +71,22 @@ def _is_keyframe(kind: int, body: bytes) -> bool:
     return kind == VIDEO and len(body) > 1 and (body[0] >> 4) & 0x7 == 1 and not _is_codec_header(kind, body)
 
 
-def retime(source: BinaryIO, sink: BinaryIO, log: Callable[[str, str], None], wait_keyframe: bool = False) -> None:
+def retime(source: BinaryIO, sink: BinaryIO, log: Callable[[str, str], None], wait_keyframe: bool = False,
+           catch_up_seconds: Optional[float] = None) -> None:
     """Copy FLV tags from `source` to `sink` with corrected timestamps, until either side closes.
 
     `wait_keyframe`: drop audio and video frames before the first video keyframe (codec headers and metadata kept).
+    `catch_up_seconds`: once the output is this far behind the wall clock (the source ran slower than real time),
+    move its timestamps forward to real time at the next video keyframe, logged as "resync". Without it, the
+    lag only grows: MediaMTX keeps /live continuous across radio restarts. A viewer who joins a stream that is
+    far behind starts on a stale point, then the player jumps to a later track. None or 0: never.
     """
     sink.write(read_exact(source, FLV_HEADER_SIZE))
     start = time.monotonic()
     offset = None
     last_out: Dict[int, int] = {}  # per tag type
     started = not wait_keyframe
+    catch_up_ms = int(catch_up_seconds * 1000) if catch_up_seconds else 0
     while True:
         waiting = time.monotonic()
         header, body = read_tag(source)
@@ -94,6 +100,16 @@ def retime(source: BinaryIO, sink: BinaryIO, log: Callable[[str, str], None], wa
             elif kind != SCRIPT and not _is_codec_header(kind, body):
                 continue
         timestamp = int.from_bytes(header[4:7], "big") | header[7] << 24
+
+        if catch_up_ms and offset is not None and last_out and _is_keyframe(kind, body):
+            behind = int((time.monotonic() - start) * 1000) - max(last_out.values())
+            if behind > catch_up_ms:
+                # Audio and video move together (lip sync kept), and the jump check below sees no discontinuity.
+                offset += behind
+                for key in last_out:
+                    last_out[key] += behind
+                log("resync", f"output {behind / 1000:.1f}s behind real time (the source ran slower than real "
+                    "time); timestamps moved forward to real time, so viewers who join start at the live edge")
 
         previous = last_out.get(kind)
         if offset is None or (previous is not None and abs(timestamp + offset - previous) > JUMP_MS):

@@ -157,9 +157,11 @@ OPTIONS: List[Option] = [
     Option("stall_timeout", float, 15.0, "Stability", "Stall timeout (s)", "Restart the encoder if no frame goes out for this long.",
            minimum=3, maximum=300),
     Option("drift_resync", float, 10.0, "Stability", "Resync after drift (s)",
-           "Restart the radio encoder once its stream time is this far behind real time (the machine was too "
-           "slow to keep up): viewers who join would otherwise start on a stale point, then jump to a later "
-           "track. The audio still in the encoder is played again, so nothing is skipped. 0 = never.",
+           "Once the outgoing stream is this far behind real time (the machine was too slow to keep up), put it "
+           "back on real time: viewers who join would otherwise start on a stale point, then jump to a later "
+           "track. Through the switcher, its output moves its timestamps forward (current viewers may see a "
+           "short hiccup); a radio publishing directly restarts its encoder instead, replaying the audio still "
+           "in it. 0 = never.",
            minimum=0, maximum=600),
     Option("network_timeout", float, 10.0, "Stability", "Network timeout (s)", "RTMP read/write timeout.", minimum=1, maximum=300),
     Option("cache_dir", str, str(DEFAULT_CACHE_DIR), "Stability", "Cache folder", "Loudness cache and pre-rendered assets.",

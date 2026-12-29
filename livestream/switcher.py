@@ -293,7 +293,8 @@ class Output:
     def _pump(self, reader: subprocess.Popen, encoder: subprocess.Popen) -> None:
         try:
             # From a keyframe: the destination's first picture must be decodable (nothing is re-encoded).
-            retime(reader.stdout, encoder.stdin, self.incident, wait_keyframe=True)
+            retime(reader.stdout, encoder.stdin, self.incident, wait_keyframe=True,
+                   catch_up_seconds=getattr(self.args, "drift_resync", None))
         except (EOFError, BrokenPipeError, ValueError, OSError):
             pass  # one side went away; check() restarts both
         finally:

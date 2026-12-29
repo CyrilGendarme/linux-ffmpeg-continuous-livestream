@@ -15,6 +15,7 @@ import sys
 from collections import deque
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from .audio_feed import AudioFeeder
 from . import health
@@ -777,6 +778,12 @@ class ProgressWatchdog:
 STARTUP_GRACE_SECONDS = 30.0
 
 
+def publishes_locally(url: str) -> bool:
+    """True for the local MediaMTX (the switcher setup), whose /live the switcher re-times."""
+    host = urlsplit(url).hostname or ""
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
 def drift_resync_reason(watchdog: ProgressWatchdog, limit: Optional[float]) -> Optional[str]:
     """Why the encoder must restart to get back in step with real time, or None.
 
@@ -851,7 +858,10 @@ def run_cycle(feeder: AudioFeeder, overlay: OverlayFeed, live: LiveConfig, argv,
         limit = argv.stall_timeout if watchdog.started else argv.stall_timeout + STARTUP_GRACE_SECONDS
         if watchdog.seconds_since_progress() > limit:
             raise RuntimeError(f"No video frame output for {watchdog.seconds_since_progress():.0f}s (connection stalled?)")
-        reason = drift_resync_reason(watchdog, getattr(argv, "drift_resync", None))
+        # Through the switcher (local MediaMTX), a restart would not help: /live stays continuous, and the
+        # switcher's output catches up with real time itself (flv.retime). Only a direct publish restarts.
+        resync = None if publishes_locally(argv.rtmp_url) else getattr(argv, "drift_resync", None)
+        reason = drift_resync_reason(watchdog, resync)
         if reason:
             raise RuntimeError(reason)
 

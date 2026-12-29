@@ -16,7 +16,7 @@ from unittest import mock
 from livestream import flv
 from livestream.audio_feed import AudioFeeder
 from livestream.health import DriftMonitor, clock, snapshot, warning
-from livestream.runner import ProgressWatchdog, describe_audio_loss, drift_resync_reason
+from livestream.runner import ProgressWatchdog, describe_audio_loss, drift_resync_reason, publishes_locally
 
 
 def make_track(path: Path, seconds: float) -> None:
@@ -108,6 +108,41 @@ class RetimeTest(unittest.TestCase):
             flv.retime(source, io.BytesIO(), lambda kind, message: log.append((kind, message)))
         self.assertEqual([kind for kind, _ in log], ["input-gap", "input-jump"])
         self.assertIn("jumped +5000 ms (source content missing, dropped upstream)", log[1][1])
+
+    @staticmethod
+    def timestamps(data: bytes) -> list:
+        data, found = data[flv.FLV_HEADER_SIZE:], []
+        while data:
+            found.append((data[0], int.from_bytes(data[4:7], "big") | data[7] << 24))
+            data = data[11 + int.from_bytes(data[1:4], "big") + 4:]
+        return found
+
+    def test_output_behind_real_time_catches_up_at_a_keyframe(self):
+        head = b"FLV\x01\x05\0\0\0\x09" + b"\0\0\0\0"
+        inter = b"\x27\x01xxxx"
+        before = flv_tag(flv.VIDEO, 0) + flv_tag(flv.AUDIO, 10, b"\xaf\x01xxxx") + flv_tag(flv.VIDEO, 40, inter)
+        # The source went on continuously (as MediaMTX keeps /live), but 1.5 s of real time went by.
+        after = flv_tag(flv.VIDEO, 80, inter) + flv_tag(flv.VIDEO, 120) + flv_tag(flv.AUDIO, 130, b"\xaf\x01xxxx")
+        source = SlowSource(head + before + after, len(head + before), 1.5)
+        sink, log = io.BytesIO(), []
+        with self.assertRaises(EOFError):
+            flv.retime(source, sink, lambda kind, message: log.append((kind, message)), catch_up_seconds=1.0)
+        self.assertEqual([kind for kind, _ in log], ["resync"])
+        out = self.timestamps(sink.getvalue())
+        self.assertEqual([ms for _, ms in out[:4]], [0, 10, 40, 80])  # not before a keyframe
+        jump = out[4][1] - 120
+        self.assertGreater(jump, 1300)
+        self.assertEqual(out[5][1], 130 + jump)  # audio moved with the video
+
+    def test_no_catch_up_when_disabled(self):
+        head = b"FLV\x01\x05\0\0\0\x09" + b"\0\0\0\0"
+        data = flv_tag(flv.VIDEO, 0) + flv_tag(flv.VIDEO, 40)
+        sink, log = io.BytesIO(), []
+        with self.assertRaises(EOFError):
+            flv.retime(SlowSource(head + data, len(head) + len(data) // 2, 1.2), sink,
+                       lambda kind, message: log.append((kind, message)))
+        self.assertEqual([ms for _, ms in self.timestamps(sink.getvalue())], [0, 40])
+        self.assertEqual(log, [])
 
 
 class AudioLossTest(unittest.TestCase):
@@ -223,6 +258,11 @@ class DriftResyncTest(unittest.TestCase):
         self.assertIsNone(drift_resync_reason(self.watchdog(30.0), 10.0))  # ahead: a restart would not help
         self.assertIsNone(drift_resync_reason(self.watchdog(-60.0), 0.0))
         self.assertIsNone(drift_resync_reason(self.watchdog(-60.0), None))
+
+    def test_only_a_direct_publish_restarts(self):
+        self.assertTrue(publishes_locally("rtmp://127.0.0.1:1935/radio"))
+        self.assertTrue(publishes_locally("rtmp://localhost:1945/radio"))
+        self.assertFalse(publishes_locally("rtmp://a.rtmp.youtube.com/live2/key"))
 
 
 if __name__ == "__main__":
