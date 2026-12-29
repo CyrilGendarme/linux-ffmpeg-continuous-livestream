@@ -29,6 +29,7 @@ from .ffmpeg import (
     low_priority,
     overlay_fps,
 )
+from .flv import CATCH_UP_MIN_SECONDS
 from .health import clock, warning
 from .loudness import LoudnessNormalizer
 from .media import display_stem, extract_cover, extract_track_fields, ffprobe_json, find_audio_files, probe_duration_seconds
@@ -784,6 +785,18 @@ def publishes_locally(url: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
+def output_catch_up(args) -> Callable[[], float]:
+    """Seconds the switcher will skip in the next silence between two tracks (see AudioFeeder `catch_up`)."""
+    if not publishes_locally(args.rtmp_url) or not getattr(args, "drift_resync", None):
+        return lambda: 0.0  # no switcher, or catching up is off
+
+    def catch_up() -> float:
+        lag = health.read_output_lag(args.cache_dir)
+        return lag if lag >= CATCH_UP_MIN_SECONDS else 0.0  # what flv.retime catches up
+
+    return catch_up
+
+
 def drift_resync_reason(watchdog: ProgressWatchdog, limit: Optional[float]) -> Optional[str]:
     """Why the encoder must restart to get back in step with real time, or None.
 
@@ -1003,6 +1016,7 @@ def main() -> int:
             start_seconds=resume_from[1] if resume_from else 0.0,
             fade_out_seconds=float(args.track_fade_out_seconds),
             gap_seconds=float(args.track_gap_seconds),
+            catch_up=output_catch_up(args),
         )
 
         # Everything allocated so far lives as long as the process: keep it out of

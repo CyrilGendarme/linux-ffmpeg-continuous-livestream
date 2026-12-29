@@ -297,7 +297,8 @@ class Output:
         try:
             # From a keyframe: the destination's first picture must be decodable (nothing is re-encoded).
             retime(reader.stdout, encoder.stdin, self.incident, wait_keyframe=True,
-                   catch_up_seconds=getattr(self.args, "drift_resync", None))
+                   catch_up_seconds=getattr(self.args, "drift_resync", None),
+                   report_lag=lambda seconds: health.write_output_lag(self.args.cache_dir, seconds))
         except (EOFError, BrokenPipeError, ValueError, OSError):
             pass  # one side went away; check() restarts both
         finally:

@@ -23,7 +23,7 @@ JUMP_MS = 300  # larger steps within one track are discontinuities (frames are 2
 INPUT_GAP_SECONDS = 2.0
 SILENT_AAC_BYTES = 16  # a silent 1024-sample AAC frame from FFmpeg's encoder is 6 bytes
 SILENCE_SECONDS = 0.5  # silence needed before catching up in it (the radio leaves track_gap_seconds)
-CATCH_UP_MIN_SECONDS = 1.0  # less is jitter, not worth lengthening a pause for
+CATCH_UP_MIN_SECONDS = 0.3  # less is jitter (the radio shortens its silence by what is caught up in it)
 FLV_HEADER_SIZE = 9 + 4  # file header + the first PreviousTagSize
 TAG_HEADER_SIZE = 11
 AUDIO, VIDEO, SCRIPT = 8, 9, 18
@@ -80,7 +80,8 @@ def _is_keyframe(kind: int, body: bytes) -> bool:
 
 
 def retime(source: BinaryIO, sink: BinaryIO, log: Callable[[str, str], None], wait_keyframe: bool = False,
-           catch_up_seconds: Optional[float] = None) -> None:
+           catch_up_seconds: Optional[float] = None,
+           report_lag: Optional[Callable[[float], None]] = None) -> None:
     """Copy FLV tags from `source` to `sink` with corrected timestamps, until either side closes.
 
     `wait_keyframe`: drop audio and video frames before the first video keyframe (codec headers and metadata kept).
@@ -91,6 +92,8 @@ def retime(source: BinaryIO, sink: BinaryIO, log: Callable[[str, str], None], wa
     between two tracks) once it is CATCH_UP_MIN_SECONDS behind, logged as "catch-up" (the pause just lasts
     longer); and as a fallback at the next video keyframe once it is `catch_up_seconds` behind, logged as
     "resync" (a hiccup for viewers watching). None or 0: never.
+    `report_lag(seconds)`: called at each video keyframe with how far the output is behind real time
+    (negative: ahead), so the radio can shorten its next silence by what will be caught up in it.
     """
     sink.write(read_exact(source, FLV_HEADER_SIZE))
     start = time.monotonic()
@@ -128,7 +131,7 @@ def retime(source: BinaryIO, sink: BinaryIO, log: Callable[[str, str], None], wa
                 if in_silence and behind >= CATCH_UP_MIN_SECONDS * 1000:
                     silence_used = True
                     log("catch-up", f"output {behind / 1000:.1f}s behind real time: caught up during a silence "
-                        "(the pause between two tracks lasts that much longer)")
+                        "(the radio left that much less silence, see track_gap_seconds)")
                 elif behind > catch_up_ms:
                     log("resync", f"output {behind / 1000:.1f}s behind real time (the source ran slower than real "
                         "time, with no silence to catch up in); timestamps moved forward to real time, so viewers "
@@ -154,6 +157,8 @@ def retime(source: BinaryIO, sink: BinaryIO, log: Callable[[str, str], None], wa
             offset = anchor - timestamp
         out = timestamp + offset
         last_out[kind] = out
+        if report_lag is not None and _is_keyframe(kind, body):
+            report_lag((time.monotonic() - start) - max(last_out.values()) / 1000)
 
         header[4:7] = (out & 0xFFFFFF).to_bytes(3, "big")
         header[7] = (out >> 24) & 0xFF

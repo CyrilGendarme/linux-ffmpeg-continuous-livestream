@@ -154,6 +154,32 @@ class FadeTest(unittest.TestCase):
         self.assertAlmostEqual(max(abs(value) for value in left[int(4.5 * 48000):5 * 48000]), full, delta=0.05 * full)
         self.assertEqual(started, [a, b])
 
+    def test_silence_is_shortened_by_what_the_switcher_catches_up(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a, b = Path(folder) / "a.wav", Path(folder) / "b.wav"
+            make_track(a, 1)
+            make_track(b, 1)
+            for behind, silence in ((0.5, 1.0), (5.0, audio_feed.MIN_GAP_SECONDS)):
+                sink, log = io.BytesIO(), []
+                feeder = AudioFeeder(iter([a, b]), 0.0, log.append, gap_seconds=1.5, catch_up=lambda: behind)
+                self.assertTrue(feeder.feed(sink, lambda _track: None, threading.Event()))
+                self.assertAlmostEqual(len(sink.getvalue()) / 8 / 48000, 2 + silence, places=3)
+                self.assertIn(f"shortened to {silence:.1f}s", "".join(log))
+
+
+class OutputLagFileTest(unittest.TestCase):
+    def test_published_lag_is_read_back_until_it_is_stale(self):
+        from livestream import health
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(health.read_output_lag(folder), 0.0)  # no switcher
+            health.write_output_lag(folder, 1.75)
+            self.assertEqual(health.read_output_lag(folder), 1.75)
+            health.write_output_lag(folder, -0.4)
+            self.assertEqual(health.read_output_lag(folder), 0.0)  # ahead: nothing to catch up
+            health.write_output_lag(folder, 2.0)
+            with mock.patch.object(health.time, "time", return_value=time.time() + 60):
+                self.assertEqual(health.read_output_lag(folder), 0.0)  # the switcher stopped
+
 
 @mock.patch.object(audio_feed, "PREPARE_AHEAD_SECONDS", 1.5)
 class PrepareAheadTest(unittest.TestCase):

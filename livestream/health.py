@@ -143,3 +143,39 @@ class DriftMonitor:
             self._reported = 0.0
             return [("drift-end", f"stream time back in step with real time after {elapsed}")]
         return []
+
+
+# -- the switcher's lag, shared with the radio --------------------------------
+# The switcher catches up with real time in the silence between two tracks
+# (livestream.flv.retime); the radio shortens that silence by the same amount,
+# so the pause stays as long as track_gap_seconds and the audio is smooth.
+OUTPUT_LAG_FILE = "output-lag.json"  # in the instance's cache_dir, which both read
+OUTPUT_LAG_MAX_AGE = 15.0  # older: the switcher is not running, nothing will be caught up
+
+
+def write_output_lag(cache_dir, seconds: float) -> None:
+    """Publish how far the switcher's output is behind real time (best effort)."""
+    import json
+    from pathlib import Path
+
+    target = Path(cache_dir).expanduser() / OUTPUT_LAG_FILE
+    partial = target.with_suffix(".tmp")
+    try:
+        partial.write_text(json.dumps({"lag": round(seconds, 3), "at": time.time()}), encoding="utf-8")
+        partial.replace(target)
+    except OSError:
+        pass
+
+
+def read_output_lag(cache_dir) -> float:
+    """The switcher's last published lag behind real time, in seconds (0 when unknown, stale or ahead)."""
+    import json
+    from pathlib import Path
+
+    try:
+        data = json.loads((Path(cache_dir).expanduser() / OUTPUT_LAG_FILE).read_text(encoding="utf-8"))
+        if time.time() - float(data["at"]) > OUTPUT_LAG_MAX_AGE:
+            return 0.0
+        return max(0.0, float(data["lag"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0.0

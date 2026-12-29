@@ -160,12 +160,23 @@ class RetimeTest(unittest.TestCase):
         video = [ms for kind, ms in out if kind == flv.VIDEO]
         self.assertGreater(max(b - a for a, b in zip(video, video[1:])), 1000)  # the picture moves with it
 
+    def test_lag_is_reported_at_each_keyframe(self):
+        head = b"FLV\x01\x05\0\0\0\x09" + b"\0\0\0\0"
+        data = flv_tag(flv.VIDEO, 0) + flv_tag(flv.VIDEO, 40, b"\x27\x01xxxx") + flv_tag(flv.VIDEO, 80)
+        lags = []
+        with self.assertRaises(EOFError):
+            flv.retime(SlowSource(head + data, len(head) + len(data) * 2 // 3, 0.5), io.BytesIO(),
+                       lambda *_: None, report_lag=lags.append)
+        self.assertEqual(len(lags), 2)
+        self.assertAlmostEqual(lags[0], 0.0, delta=0.1)
+        self.assertAlmostEqual(lags[1], 0.42, delta=0.1)  # 0.5 s of real time for 80 ms of stream
+
     def test_no_catch_up_for_a_small_lag(self):
         head = b"FLV\x01\x05\0\0\0\x09" + b"\0\0\0\0"
         data = flv_tag(flv.AUDIO, 0, MUSIC) + b"".join(flv_tag(flv.AUDIO, 21 * n, SILENT) for n in range(1, 40))
         log = []
         with self.assertRaises(EOFError):
-            flv.retime(SlowSource(head + data, len(head) + len(flv_tag(flv.AUDIO, 0, MUSIC)), 0.3), io.BytesIO(),
+            flv.retime(SlowSource(head + data, len(head) + len(flv_tag(flv.AUDIO, 0, MUSIC)), 0.2), io.BytesIO(),
                        lambda kind, message: log.append((kind, message)), catch_up_seconds=10.0)
         self.assertEqual(log, [])
 

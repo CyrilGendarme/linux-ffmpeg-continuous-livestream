@@ -1,9 +1,11 @@
 """Stream tracks one after another into the encoder as raw PCM.
 
 Tracks never overlap: each one fades out over its last `fade_out` seconds,
-then `gap` seconds of silence follow (where the switcher catches up with real
-time, see livestream.flv.retime), then the next one starts at volume 0 and
-fades in over `fade_in` seconds. The
+then `gap` seconds of silence follow, then the next one starts at volume 0 and
+fades in over `fade_in` seconds. The switcher catches up with real time in
+that silence (livestream.flv.retime) when the radio fell behind; `catch_up()`
+tells by how much, and the silence is shortened by as much, so the pause
+heard stays `gap` seconds long. The
 mixer keeps just the last `fade_out` seconds of the current track in memory,
 to fade them out once the track's end is known.
 
@@ -56,6 +58,9 @@ REPLAY_SECONDS = 15.0
 # Pause after a track fails to open, or after a mixer error, so a lasting
 # failure (e.g. no memory left to start a decoder) does not spin through the playlist.
 FAILURE_PAUSE_SECONDS = 1.0
+# The silence between two tracks is never shortened below this: the switcher must
+# see flv.SILENCE_SECONDS of it to recognise it.
+MIN_GAP_SECONDS = 0.8
 # A second mixer error within this distance of the first, in the same track, skips the track.
 SAME_PLACE_SECONDS = 2.0
 
@@ -198,8 +203,10 @@ class AudioFeeder:
         start_seconds: float = 0.0,
         fade_out_seconds: float = 0.0,
         gap_seconds: float = 0.0,
+        catch_up: Callable[[], float] = lambda: 0.0,
     ) -> None:
         self._gap_frames = max(0, int(gap_seconds * PCM_SAMPLE_RATE))
+        self._catch_up = catch_up  # seconds the switcher will skip in the next silence
         self._tracks = tracks
         self._start_seconds = max(0.0, start_seconds)  # into the first track only (resume)
         self._start_frames = 0  # where the track about to be announced starts
@@ -343,8 +350,15 @@ class AudioFeeder:
                                       "(download or disk); the radio may have frozen meanwhile"))
                 if current is None:
                     return
-                # Silence before the next track: the switcher catches up with real time there (flv.retime).
+                # Silence before the next track: the switcher catches up with real time there (flv.retime),
+                # and it is that much shorter, so the pause stays the same length and nothing is heard of it.
                 silence = self._gap_frames
+                if silence:
+                    skipped = self._catch_up()
+                    if skipped > 0:
+                        silence = max(int(MIN_GAP_SECONDS * PCM_SAMPLE_RATE), silence - int(skipped * PCM_SAMPLE_RATE))
+                        self._log(f"Silence before {current.track.name} shortened to "
+                                  f"{silence / PCM_SAMPLE_RATE:.1f}s: the stream catches up {skipped:.1f}s there")
                 while silence > 0:
                     frames = min(CHUNK_FRAMES, silence)
                     yield bytes(frames * PCM_CHANNELS * SAMPLE_BYTES)
