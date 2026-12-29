@@ -125,6 +125,24 @@ class FadeTest(unittest.TestCase):
         self.assertLess(level(3.0), 0.15 * full)  # b starts silent
         self.assertAlmostEqual(level(3.6), full, delta=0.05 * full)  # and is at full volume after 0.5 s
 
+    def test_silence_between_tracks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a, b = Path(folder) / "a.wav", Path(folder) / "b.wav"
+            make_track(a, 2)
+            make_track(b, 2)
+            sink, started = io.BytesIO(), []
+            feeder = AudioFeeder(iter([a, b]), 0.5, print, fade_out_seconds=0.5, gap_seconds=1.5)
+            self.assertTrue(feeder.feed(sink, started.append, threading.Event()))
+        samples = array("f")
+        samples.frombytes(sink.getvalue())
+        left = samples[::2]
+        self.assertEqual(len(left), int(5.5 * 48000))  # 2 s + 1.5 s of silence + 2 s, none after the last track
+        self.assertEqual(max(abs(value) for value in left[2 * 48000:int(3.5 * 48000)]), 0.0)
+        full = max(abs(value) for value in left[48000:int(1.4 * 48000)])
+        self.assertGreater(full, 0.0)
+        self.assertAlmostEqual(max(abs(value) for value in left[int(4.5 * 48000):5 * 48000]), full, delta=0.05 * full)
+        self.assertEqual(started, [a, b])
+
 
 @mock.patch.object(audio_feed, "PREPARE_AHEAD_SECONDS", 1.5)
 class PrepareAheadTest(unittest.TestCase):

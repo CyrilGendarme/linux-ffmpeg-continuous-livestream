@@ -1,7 +1,9 @@
 """Stream tracks one after another into the encoder as raw PCM.
 
 Tracks never overlap: each one fades out over its last `fade_out` seconds,
-then the next one starts at volume 0 and fades in over `fade_in` seconds. The
+then `gap` seconds of silence follow (where the switcher catches up with real
+time, see livestream.flv.retime), then the next one starts at volume 0 and
+fades in over `fade_in` seconds. The
 mixer keeps just the last `fade_out` seconds of the current track in memory,
 to fade them out once the track's end is known.
 
@@ -195,7 +197,9 @@ class AudioFeeder:
         prepare: Callable[[Path], bool] = lambda _track: True,
         start_seconds: float = 0.0,
         fade_out_seconds: float = 0.0,
+        gap_seconds: float = 0.0,
     ) -> None:
+        self._gap_frames = max(0, int(gap_seconds * PCM_SAMPLE_RATE))
         self._tracks = tracks
         self._start_seconds = max(0.0, start_seconds)  # into the first track only (resume)
         self._start_frames = 0  # where the track about to be announced starts
@@ -339,6 +343,12 @@ class AudioFeeder:
                                       "(download or disk); the radio may have frozen meanwhile"))
                 if current is None:
                     return
+                # Silence before the next track: the switcher catches up with real time there (flv.retime).
+                silence = self._gap_frames
+                while silence > 0:
+                    frames = min(CHUNK_FRAMES, silence)
+                    yield bytes(frames * PCM_CHANNELS * SAMPLE_BYTES)
+                    silence -= frames
         finally:
             if current is not None:
                 current.close()

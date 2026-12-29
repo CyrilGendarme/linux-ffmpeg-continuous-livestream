@@ -84,6 +84,10 @@ def flv_tag(kind: int, timestamp: int, data: bytes = b"\x17\x01xxxx") -> bytes:
     return header + data + (len(header) + len(data)).to_bytes(4, "big")
 
 
+MUSIC = b"\xaf\x01" + bytes(400)  # AAC frames: music is hundreds of bytes,
+SILENT = b"\xaf\x01" + bytes(6)  # silence 6
+
+
 class SlowSource(io.BytesIO):
     """Pauses once, before the byte at `pause_at`."""
 
@@ -120,9 +124,9 @@ class RetimeTest(unittest.TestCase):
     def test_output_behind_real_time_catches_up_at_a_keyframe(self):
         head = b"FLV\x01\x05\0\0\0\x09" + b"\0\0\0\0"
         inter = b"\x27\x01xxxx"
-        before = flv_tag(flv.VIDEO, 0) + flv_tag(flv.AUDIO, 10, b"\xaf\x01xxxx") + flv_tag(flv.VIDEO, 40, inter)
+        before = flv_tag(flv.VIDEO, 0) + flv_tag(flv.AUDIO, 10, MUSIC) + flv_tag(flv.VIDEO, 40, inter)
         # The source went on continuously (as MediaMTX keeps /live), but 1.5 s of real time went by.
-        after = flv_tag(flv.VIDEO, 80, inter) + flv_tag(flv.VIDEO, 120) + flv_tag(flv.AUDIO, 130, b"\xaf\x01xxxx")
+        after = flv_tag(flv.VIDEO, 80, inter) + flv_tag(flv.VIDEO, 120) + flv_tag(flv.AUDIO, 130, MUSIC)
         source = SlowSource(head + before + after, len(head + before), 1.5)
         sink, log = io.BytesIO(), []
         with self.assertRaises(EOFError):
@@ -133,6 +137,37 @@ class RetimeTest(unittest.TestCase):
         jump = out[4][1] - 120
         self.assertGreater(jump, 1300)
         self.assertEqual(out[5][1], 130 + jump)  # audio moved with the video
+
+    def test_catches_up_during_a_silence_long_before_the_fallback(self):
+        head = b"FLV\x01\x05\0\0\0\x09" + b"\0\0\0\0"
+        inter = b"\x27\x01xxxx"
+        before = flv_tag(flv.VIDEO, 0) + flv_tag(flv.AUDIO, 0, MUSIC)
+        # 1.8 s of real time pass; then the source reaches the silence between two tracks (21 ms AAC frames).
+        silence = b"".join(flv_tag(flv.AUDIO, 20 + 21 * n, SILENT) + flv_tag(flv.VIDEO, 20 + 21 * n, inter)
+                           for n in range(40))
+        after = flv_tag(flv.AUDIO, 900, MUSIC) + flv_tag(flv.AUDIO, 921, SILENT) + flv_tag(flv.AUDIO, 942, SILENT)
+        source = SlowSource(head + before + silence + after, len(head + before), 1.8)
+        sink, log = io.BytesIO(), []
+        with self.assertRaises(EOFError):
+            flv.retime(source, sink, lambda kind, message: log.append((kind, message)), catch_up_seconds=10.0)
+        self.assertEqual([kind for kind, _ in log], ["catch-up"])  # once per silence, and not for a short one
+        out = self.timestamps(sink.getvalue())
+        audio = [ms for kind, ms in out if kind == flv.AUDIO]
+        steps = [b - a for a, b in zip(audio, audio[1:])]
+        jump = max(steps)
+        self.assertGreater(jump, 1000)
+        self.assertEqual(steps.index(jump), 24)  # after 0.5 s of silence (frames 1..24), not before
+        video = [ms for kind, ms in out if kind == flv.VIDEO]
+        self.assertGreater(max(b - a for a, b in zip(video, video[1:])), 1000)  # the picture moves with it
+
+    def test_no_catch_up_for_a_small_lag(self):
+        head = b"FLV\x01\x05\0\0\0\x09" + b"\0\0\0\0"
+        data = flv_tag(flv.AUDIO, 0, MUSIC) + b"".join(flv_tag(flv.AUDIO, 21 * n, SILENT) for n in range(1, 40))
+        log = []
+        with self.assertRaises(EOFError):
+            flv.retime(SlowSource(head + data, len(head) + len(flv_tag(flv.AUDIO, 0, MUSIC)), 0.3), io.BytesIO(),
+                       lambda kind, message: log.append((kind, message)), catch_up_seconds=10.0)
+        self.assertEqual(log, [])
 
     def test_no_catch_up_when_disabled(self):
         head = b"FLV\x01\x05\0\0\0\x09" + b"\0\0\0\0"

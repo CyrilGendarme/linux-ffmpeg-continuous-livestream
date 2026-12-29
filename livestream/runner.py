@@ -854,13 +854,15 @@ def run_cycle(feeder: AudioFeeder, overlay: OverlayFeed, live: LiveConfig, argv,
         thread.start()
     audio_thread = threads[0]
 
+    through_switcher = publishes_locally(argv.rtmp_url)
+
     def check_health() -> None:
         limit = argv.stall_timeout if watchdog.started else argv.stall_timeout + STARTUP_GRACE_SECONDS
         if watchdog.seconds_since_progress() > limit:
             raise RuntimeError(f"No video frame output for {watchdog.seconds_since_progress():.0f}s (connection stalled?)")
         # Through the switcher (local MediaMTX), a restart would not help: /live stays continuous, and the
         # switcher's output catches up with real time itself (flv.retime). Only a direct publish restarts.
-        resync = None if publishes_locally(argv.rtmp_url) else getattr(argv, "drift_resync", None)
+        resync = None if through_switcher else getattr(argv, "drift_resync", None)
         reason = drift_resync_reason(watchdog, resync)
         if reason:
             raise RuntimeError(reason)
@@ -868,6 +870,8 @@ def run_cycle(feeder: AudioFeeder, overlay: OverlayFeed, live: LiveConfig, argv,
     try:
         while process.poll() is None:
             for kind, message in watchdog.incidents():
+                if kind.startswith("drift") and through_switcher:
+                    continue  # the switcher catches up with real time, and reports what viewers get (output-drift)
                 announce(warning(f"radio-{kind}", message))
             check_health()
             live.poll()
@@ -998,6 +1002,7 @@ def main() -> int:
             prepare=prepare,
             start_seconds=resume_from[1] if resume_from else 0.0,
             fade_out_seconds=float(args.track_fade_out_seconds),
+            gap_seconds=float(args.track_gap_seconds),
         )
 
         # Everything allocated so far lives as long as the process: keep it out of

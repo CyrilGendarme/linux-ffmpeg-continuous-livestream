@@ -88,6 +88,11 @@ OPTIONS: List[Option] = [
            choices=("flv", "mpegts")),
     Option("track_fade_out_seconds", float, 5.0, "Stream", "Fade-out (s)",
            "Each track fades out over its last seconds; tracks never overlap.", minimum=0, maximum=30),
+    Option("track_gap_seconds", float, 3.0, "Stream", "Silence between tracks (s)",
+           "Silence after a track has faded out, before the next one fades in. Through the switcher, the stream "
+           "catches up with real time there when the machine was too slow to keep up (see drift_resync): the "
+           "pause then lasts that much longer, instead of a hiccup in the middle of a track. 0 = none.",
+           minimum=0, maximum=10),
     Option("track_fade_seconds", float, 3.0, "Stream", "Fade-in (s)",
            "Each track starts silent and fades in over its first seconds, once the previous one has faded out.",
            minimum=0, maximum=30),

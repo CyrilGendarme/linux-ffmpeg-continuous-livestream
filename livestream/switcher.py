@@ -248,6 +248,9 @@ class Output:
         if kind.startswith("input-") and time.monotonic() - self.switched_at < SWITCH_SETTLE_SECONDS:
             announce(f"{message} (source change)")  # MediaMTX moves timestamps ahead on each new publisher
             return
+        if kind == "catch-up":  # routine, and unnoticed: the pause between two tracks lasts a little longer
+            announce(f"Output {message}")
+            return
         name = kind if kind.startswith("input-") else f"output-{kind}"
         announce(warning(name, f"{message} (on air: {NAMES[self.on_air]})"))
 
