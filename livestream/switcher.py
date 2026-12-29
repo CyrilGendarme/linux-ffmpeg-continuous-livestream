@@ -397,6 +397,9 @@ class Forwarder:
         if self.process is not None:
             code = self.process.poll()
             if code is None:
+                # What this destination receives (output-drift is measured before the copies, on /out).
+                for kind, message in self.watchdog.incidents():
+                    self.log(warning(f"output-forward-{kind}", f"{self.name}: {message}"))
                 limit = self.args.stall_timeout + (0 if self.watchdog.started else STARTUP_GRACE_SECONDS)
                 if self.watchdog.seconds_since_progress() <= limit:
                     return
