@@ -44,9 +44,9 @@ def overlay_queue_size(fps: float) -> int:
 def lowest_nice_step() -> int:
     """Increment that brings this process's children to nice 19 (nice is relative to the parent).
 
-    The pipeline itself runs at a raised priority (nice -15, see
+    The pipeline itself runs at a raised priority (nice -20, see
     radiofull-headless.sh): "nice -n 19" alone would leave its background
-    work at +4, still above every ordinary program.
+    work at -1, still above every ordinary program.
     """
     return 19 - os.nice(0) if hasattr(os, "nice") else 19
 

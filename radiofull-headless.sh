@@ -103,12 +103,12 @@ load_instance() {
 # would otherwise pick the biggest process: the radio. Children (encoders,
 # decoders) inherit both. Background work inside the radio (loudness scan,
 # overlay pre-rendering) drops to nice 19 on its own.
-# -15 gets the pipeline ~28 times the CPU share of a normal process (nice 0).
-PIPELINE_NICE=-15
+# -20, the highest nice: ~87 times the CPU share of a normal process (nice 0).
+PIPELINE_NICE=-20
 PIPELINE_OOM_SCORE_ADJ=-900
 # systemd units only: share against the other services and login sessions
 # (default 100), applied by the kernel before nice even comes into play.
-PIPELINE_CPU_WEIGHT=1000
+PIPELINE_CPU_WEIGHT=10000  # the maximum
 PIPELINE_IO_WEIGHT=1000
 SYSTEMD_DIR=/etc/systemd/system
 TARGET="$UNIT_PREFIX.target"

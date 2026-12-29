@@ -93,7 +93,7 @@ that track (`WARNING bucket-download` then `track-skipped`).
 ./radiofull-headless.sh          # start (add: stop | restart | status | logs radio)
 ```
 
-Logs are in `logs/`. With passwordless sudo, `start` also raises the pipeline's priority (nice -10) and shields it
+Logs are in `logs/`. With passwordless sudo, `start` also raises the pipeline's priority (nice -20, the highest) and shields it
 from the out-of-memory killer.
 
 On a server, prefer systemd: same logs, starts at boot, and the priority and out-of-memory protection need no
