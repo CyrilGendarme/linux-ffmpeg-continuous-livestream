@@ -21,6 +21,12 @@ PCM_CHANNELS = 2
 # 256 PCM packets (1024 samples each) is ~5 s of audio.
 OVERLAY_QUEUE_SECONDS = 2.0
 AUDIO_QUEUE_SIZE = 256
+# How late the realtime filters may run and still catch up afterwards (encoding
+# faster than real time until back on the wall clock). FFmpeg's default, 2 s,
+# instead takes any longer stall (disk, CPU steal, a Python pause) as the new
+# normal ("time discontinuity detected ... resetting"): each one then stayed in
+# the stream for good, which put it ever further behind real time, while the CPU was mostly idle.
+REALTIME_LIMIT_SECONDS = 60.0
 # The background is 3 MB per raw frame: 16 frames is ~0.5 s at 30 fps and ~50 MB.
 BACKGROUND_QUEUE_SIZE = 16
 
@@ -213,10 +219,10 @@ def build_ffmpeg_command(
         + scale_out
         # Throttle output to wall-clock speed so live destinations stay fed
         # steadily and the overlay animation stays in sync with what is heard.
-        + (",realtime" if realtime else "")
+        + (f",realtime=limit={REALTIME_LIMIT_SECONDS:g}" if realtime else "")
         + "[vout]"
     )
-    audio = "[4:a]arealtime[aout]" if realtime else "[4:a]anull[aout]"
+    audio = f"[4:a]arealtime=limit={REALTIME_LIMIT_SECONDS:g}[aout]" if realtime else "[4:a]anull[aout]"
 
     return [
         "ffmpeg",

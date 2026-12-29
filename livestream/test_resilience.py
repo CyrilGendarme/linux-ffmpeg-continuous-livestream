@@ -99,6 +99,17 @@ class PlaylistSurvivesErrorsTest(unittest.TestCase):
         self.assertIn("continuing with the next track", errors[1])
 
 
+class RealtimeCatchUpTest(unittest.TestCase):
+    def test_a_stall_is_caught_up_instead_of_kept(self):
+        settings = SimpleNamespace(video_fps=30, overlay_fps=15, video_size="1280x720", background_size="1280x720",
+                                   video_bitrate="3000k", video_bufsize=None, rc_lookahead=None, video_preset="ultrafast",
+                                   encoder_threads=0, keyframe_seconds=2, audio_bitrate="160k", network_timeout=10)
+        graph = build_ffmpeg_command(3, 4, 5, 6, "rtmp://127.0.0.1/radio", "flv", settings)
+        graph = graph[graph.index("-filter_complex") + 1]
+        self.assertIn(",realtime=limit=60[vout]", graph)  # FFmpeg's 2 s default keeps any longer stall
+        self.assertIn("[4:a]arealtime=limit=60[aout]", graph)
+
+
 class FadeTest(unittest.TestCase):
     def test_tracks_fade_out_then_in_without_overlapping(self):
         with tempfile.TemporaryDirectory() as folder:
